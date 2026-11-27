@@ -1,0 +1,443 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.IO.Hashing;
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading.Channels;
+using Microsoft.Win32.SafeHandles;
+using Operon.Core.Protocol;
+using Operon.Core.Security;
+
+namespace Operon.Core.Transfer;
+
+public sealed class HighSpeedSender
+{
+    public const int DefaultChunkSize = 4 * 1024 * 1024; // 4 MB
+    public const int DefaultStreamCount = 6;
+    private const int IoBufferSize = 512 * 1024; // 512 KB zero-alloc pooled buffer
+
+    private readonly DeviceIdentity _identity;
+    private readonly ITrustStore _trustStore;
+    private readonly string _localDeviceName;
+
+    public HighSpeedSender(DeviceIdentity identity, ITrustStore trustStore, string localDeviceName)
+    {
+        _identity = identity;
+        _trustStore = trustStore;
+        _localDeviceName = localDeviceName;
+    }
+
+    public async Task<TransferResult> SendAsync(
+        IPAddress targetIp,
+        ushort targetPort,
+        IReadOnlyList<TransferInputFile> files,
+        Func<string, CancellationToken, Task<string?>> requestPinAsync,
+        IProgress<TransferProgressSnapshot>? progress = null,
+        int streamCount = DefaultStreamCount,
+        int chunkSize = DefaultChunkSize,
+        CancellationToken cancellationToken = default)
+    {
+        if (files.Count == 0)
+            throw new ArgumentException("At least one file is required.", nameof(files));
+
+        streamCount = Math.Clamp(streamCount, 1, 8);
+        chunkSize = Math.Clamp(chunkSize, 256 * 1024, 16 * 1024 * 1024);
+
+        long totalBytes = files.Sum(f => f.Size);
+        int effectiveStreams = totalBytes < chunkSize * 2 && files.Count == 1 ? 1 : Math.Min(streamCount, Math.Max(1, files.Count + (int)(totalBytes / chunkSize)));
+        effectiveStreams = Math.Clamp(effectiveStreams, 1, streamCount);
+
+        var stopwatch = Stopwatch.StartNew();
+
+        // 1. Open Control stream over TCP + TLS
+        var controlTcp = CreateTunedSocket();
+        await controlTcp.ConnectAsync(targetIp, targetPort, cancellationToken).ConfigureAwait(false);
+
+        await using var controlNetStream = new NetworkStream(controlTcp, ownsSocket: true);
+        await using var controlSsl = new SslStream(controlNetStream, leaveInnerStreamOpen: false);
+
+        string? peerCertFingerprint = null;
+        await controlSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "operon-peer",
+            EnabledSslProtocols = SslProtocols.None,
+            ClientCertificates = new X509CertificateCollection { _identity.Certificate },
+            RemoteCertificateValidationCallback = (_, cert, _, _) =>
+            {
+                if (cert is null) return false;
+                peerCertFingerprint = DeviceIdentity.ComputeCertFingerprint(cert);
+                return true;
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (string.IsNullOrEmpty(peerCertFingerprint))
+            throw new AuthenticationException("Peer did not present a TLS certificate.");
+
+        await ProtocolFraming.WriteStreamHelloAsync(controlSsl, StreamRole.Control, new byte[16], 0, cancellationToken).ConfigureAwait(false);
+
+        // 2. Authenticate (automatic if already trusted, or 6-digit PIN challenge)
+        await ProtocolFraming.WriteControlMessageAsync(
+            controlSsl,
+            ControlMessageType.AuthRequest,
+            new AuthRequestDto(_localDeviceName, _identity.Fingerprint),
+            cancellationToken).ConfigureAwait(false);
+
+        var (challengeType, challengePayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
+        if (challengeType != ControlMessageType.AuthChallenge)
+            throw new InvalidDataException($"Expected AuthChallenge, got {challengeType}.");
+
+        var challenge = ProtocolFraming.DeserializeControl<AuthChallengeDto>(challengePayload);
+        if (!string.Equals(challenge.ServerFingerprint, peerCertFingerprint, StringComparison.OrdinalIgnoreCase))
+            throw new AuthenticationException("Server fingerprint mismatch.");
+
+        if (challenge.PairingRequired)
+        {
+            string? pin = await requestPinAsync(challenge.ServerDeviceName, cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(pin))
+                throw new OperationCanceledException("Pairing cancelled by user.");
+
+            string proof = PairingProof.ComputeProof(pin, _identity.Fingerprint, peerCertFingerprint, challenge.ServerNonceHex);
+            await ProtocolFraming.WriteControlMessageAsync(
+                controlSsl,
+                ControlMessageType.PinVerifyRequest,
+                new PinVerifyRequestDto(proof),
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        var (authResType, authResPayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
+        if (authResType != ControlMessageType.AuthResult)
+            throw new InvalidDataException($"Expected AuthResult, got {authResType}.");
+
+        var authRes = ProtocolFraming.DeserializeControl<AuthResultDto>(authResPayload);
+        if (!authRes.Success || string.IsNullOrEmpty(authRes.SessionTokenHex))
+            throw new AuthenticationException(authRes.ErrorMessage ?? "Authentication rejected by receiver.");
+
+        _trustStore.Trust(peerCertFingerprint, challenge.ServerDeviceName);
+        byte[] sessionToken = Convert.FromHexString(authRes.SessionTokenHex);
+
+        // 3. Send Transfer Manifest
+        var manifestEntries = files.Select((f, idx) => new ManifestFileEntry(idx, f.RelativePath, f.Size)).ToList();
+        var manifest = new TransferManifestDto(
+            Guid.NewGuid().ToString("N"),
+            totalBytes,
+            chunkSize,
+            effectiveStreams,
+            manifestEntries);
+
+        await ProtocolFraming.WriteControlMessageAsync(controlSsl, ControlMessageType.TransferManifest, manifest, cancellationToken).ConfigureAwait(false);
+
+        var (ackType, ackPayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
+        if (ackType != ControlMessageType.ManifestAck)
+            throw new InvalidDataException($"Expected ManifestAck, got {ackType}.");
+        var ack = ProtocolFraming.DeserializeControl<ManifestAckDto>(ackPayload);
+        if (!ack.Accepted)
+            throw new IOException(ack.ErrorMessage ?? "Receiver rejected manifest.");
+
+        // 4. Build chunk work channel + open shared file handles for concurrent RandomAccess reads
+        var workChannel = Channel.CreateUnbounded<ChunkWorkItem>(new UnboundedChannelOptions { SingleWriter = true });
+        var handles = new SafeFileHandle[files.Count];
+        var remainingChunksPerFile = new int[files.Count];
+
+        try
+        {
+            long chunkSeq = 1;
+            for (int fileId = 0; fileId < files.Count; fileId++)
+            {
+                var f = files[fileId];
+                handles[fileId] = File.OpenHandle(f.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.RandomAccess);
+
+                if (f.Size == 0)
+                {
+                    remainingChunksPerFile[fileId] = 1;
+                    workChannel.Writer.TryWrite(new ChunkWorkItem(fileId, Path.GetFileName(f.RelativePath), 0, 0, chunkSeq++));
+                    continue;
+                }
+
+                int fileChunkCount = (int)((f.Size + chunkSize - 1) / chunkSize);
+                remainingChunksPerFile[fileId] = fileChunkCount;
+
+                for (long offset = 0; offset < f.Size; offset += chunkSize)
+                {
+                    int len = (int)Math.Min(chunkSize, f.Size - offset);
+                    workChannel.Writer.TryWrite(new ChunkWorkItem(fileId, Path.GetFileName(f.RelativePath), offset, len, chunkSeq++));
+                }
+            }
+            workChannel.Writer.Complete();
+
+            // 5. Telemetry state across lanes
+            long totalSentBytes = 0;
+            int completedFiles = 0;
+            var laneStates = new LaneState[effectiveStreams];
+            for (int i = 0; i < effectiveStreams; i++)
+                laneStates[i] = new LaneState(i + 1);
+
+            using var telemetryCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task? telemetryTask = progress is null ? null : RunTelemetryLoopAsync(
+                progress, totalBytes, files.Count, () => Volatile.Read(ref totalSentBytes),
+                () => Volatile.Read(ref completedFiles), laneStates, stopwatch, telemetryCts.Token);
+
+            // 6. Launch parallel TCP+TLS Data streams
+            var workers = new Task[effectiveStreams];
+            for (int s = 0; s < effectiveStreams; s++)
+            {
+                byte streamIndex = (byte)(s + 1);
+                var laneState = laneStates[s];
+                workers[s] = RunDataWorkerAsync(
+                    targetIp, targetPort, sessionToken, streamIndex, peerCertFingerprint,
+                    workChannel.Reader, handles, remainingChunksPerFile,
+                    laneState,
+                    bytesDelta => Interlocked.Add(ref totalSentBytes, bytesDelta),
+                    () => Interlocked.Increment(ref completedFiles),
+                    cancellationToken);
+            }
+
+            await Task.WhenAll(workers).ConfigureAwait(false);
+            telemetryCts.Cancel();
+            if (telemetryTask is not null)
+            {
+                try { await telemetryTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
+            }
+
+            // 7. Wait for TransferComplete confirmation from receiver
+            var (doneType, donePayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
+            if (doneType == ControlMessageType.TransferCancel)
+            {
+                var cancel = ProtocolFraming.DeserializeControl<TransferCancelDto>(donePayload);
+                throw new IOException($"Transfer cancelled by receiver: {cancel.Reason}");
+            }
+            if (doneType != ControlMessageType.TransferComplete)
+                throw new InvalidDataException($"Expected TransferComplete, got {doneType}.");
+
+            stopwatch.Stop();
+            progress?.Report(new TransferProgressSnapshot(
+                totalBytes,
+                totalBytes,
+                100,
+                stopwatch.Elapsed.TotalSeconds > 0 ? totalBytes / stopwatch.Elapsed.TotalSeconds : totalBytes,
+                0,
+                Path.GetFileName(files[^1].RelativePath),
+                files.Count,
+                files.Count,
+                laneStates.Select(l => l.Snapshot(0)).ToList()));
+
+            double avgBps = stopwatch.Elapsed.TotalSeconds > 0 ? totalBytes / stopwatch.Elapsed.TotalSeconds : totalBytes;
+            return new TransferResult(files.Count, totalBytes, stopwatch.Elapsed, avgBps);
+        }
+        finally
+        {
+            foreach (var h in handles)
+                h?.Dispose();
+        }
+    }
+
+    private async Task RunDataWorkerAsync(
+        IPAddress targetIp,
+        ushort targetPort,
+        byte[] sessionToken,
+        byte streamIndex,
+        string expectedServerFingerprint,
+        ChannelReader<ChunkWorkItem> reader,
+        SafeFileHandle[] handles,
+        int[] remainingChunksPerFile,
+        LaneState laneState,
+        Action<long> addSentBytes,
+        Action onFileFinished,
+        CancellationToken ct)
+    {
+        var socket = CreateTunedSocket();
+        await socket.ConnectAsync(targetIp, targetPort, ct).ConfigureAwait(false);
+        await using var netStream = new NetworkStream(socket, ownsSocket: true);
+        await using var ssl = new SslStream(netStream, leaveInnerStreamOpen: false);
+
+        await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        {
+            TargetHost = "operon-peer",
+            EnabledSslProtocols = SslProtocols.None,
+            ClientCertificates = new X509CertificateCollection { _identity.Certificate },
+            RemoteCertificateValidationCallback = (_, cert, _, _) =>
+                cert is not null && string.Equals(DeviceIdentity.ComputeCertFingerprint(cert), expectedServerFingerprint, StringComparison.OrdinalIgnoreCase)
+        }, ct).ConfigureAwait(false);
+
+        await ProtocolFraming.WriteStreamHelloAsync(ssl, StreamRole.Data, sessionToken, streamIndex, ct).ConfigureAwait(false);
+
+        byte[] headerBuf = new byte[ProtocolFraming.DataHeaderSize];
+        byte[] ioBuf = ArrayPool<byte>.Shared.Rent(IoBufferSize);
+        var hasher = new XxHash64();
+
+        try
+        {
+            await foreach (var item in reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                laneState.BeginChunk(item.ChunkId, item.FileName, item.Length);
+
+                // Compute chunk XxHash64 while streaming, or read into pooled chunk buffer if <= chunkSize.
+                // Since chunk header precedes payload, we compute chunk XxHash64 in fast ReadAsync pass (L3/page-cache hit!)
+                // then write header + stream payload directly from RandomAccess.
+                ulong chunkHash = 0;
+                if (item.Length > 0)
+                {
+                    hasher.Reset();
+                    long pos = item.Offset;
+                    int rem = item.Length;
+                    while (rem > 0)
+                    {
+                        int read = await RandomAccess.ReadAsync(handles[item.FileId], ioBuf.AsMemory(0, Math.Min(ioBuf.Length, rem)), pos, ct).ConfigureAwait(false);
+                        if (read == 0)
+                            throw new EndOfStreamException($"Unexpected EOF reading {item.FileName} at {pos}.");
+                        hasher.Append(ioBuf.AsSpan(0, read));
+                        pos += read;
+                        rem -= read;
+                    }
+                    chunkHash = hasher.GetCurrentHashAsUInt64();
+                }
+
+                ProtocolFraming.WriteDataChunkHeader(headerBuf, item.FileId, item.Offset, item.Length, chunkHash);
+                await ssl.WriteAsync(headerBuf, ct).ConfigureAwait(false);
+
+                long writeOffset = item.Offset;
+                int left = item.Length;
+                while (left > 0)
+                {
+                    int read = await RandomAccess.ReadAsync(handles[item.FileId], ioBuf.AsMemory(0, Math.Min(ioBuf.Length, left)), writeOffset, ct).ConfigureAwait(false);
+                    if (read == 0)
+                        throw new EndOfStreamException($"Unexpected EOF reading {item.FileName} at {writeOffset}.");
+
+                    await ssl.WriteAsync(ioBuf.AsMemory(0, read), ct).ConfigureAwait(false);
+                    writeOffset += read;
+                    left -= read;
+
+                    addSentBytes(read);
+                    laneState.AddBytes(read);
+                }
+
+                laneState.CompleteChunk();
+                if (Interlocked.Decrement(ref remainingChunksPerFile[item.FileId]) == 0)
+                    onFileFinished();
+            }
+
+            ProtocolFraming.WriteDataEndHeader(headerBuf);
+            await ssl.WriteAsync(headerBuf, ct).ConfigureAwait(false);
+            await ssl.FlushAsync(ct).ConfigureAwait(false);
+
+            // Drain any TLS 1.3 post-handshake tickets and wait for server close_notify so Winsock does not emit RST.
+            while (await ssl.ReadAsync(ioBuf.AsMemory(0, 16), ct).ConfigureAwait(false) > 0) { }
+
+            await ssl.ShutdownAsync().ConfigureAwait(false);
+            laneState.SetIdle();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(ioBuf);
+        }
+    }
+
+    private static async Task RunTelemetryLoopAsync(
+        IProgress<TransferProgressSnapshot> progress,
+        long totalBytes,
+        int totalFiles,
+        Func<long> getSentBytes,
+        Func<int> getCompletedFiles,
+        LaneState[] lanes,
+        Stopwatch sw,
+        CancellationToken ct)
+    {
+        long prevBytes = 0;
+        double prevSec = 0;
+
+        while (!ct.IsCancellationRequested)
+        {
+            await Task.Delay(180, ct).ConfigureAwait(false);
+            long nowBytes = getSentBytes();
+            double nowSec = sw.Elapsed.TotalSeconds;
+            double dt = Math.Max(0.05, nowSec - prevSec);
+            double speed = (nowBytes - prevBytes) / dt;
+            prevBytes = nowBytes;
+            prevSec = nowSec;
+
+            int pct = totalBytes > 0 ? (int)Math.Clamp(nowBytes * 100.0 / totalBytes, 0, 99) : 100;
+            double eta = speed > 1024 ? Math.Max(0, (totalBytes - nowBytes) / speed) : 0;
+
+            var laneSnapshots = lanes.Select(l => l.Snapshot(dt)).ToList();
+            string activeFile = laneSnapshots.FirstOrDefault(l => l.IsActive)?.CurrentFileName ?? string.Empty;
+
+            progress.Report(new TransferProgressSnapshot(
+                totalBytes,
+                nowBytes,
+                pct,
+                speed,
+                eta,
+                activeFile,
+                getCompletedFiles(),
+                totalFiles,
+                laneSnapshots));
+        }
+    }
+
+    private static Socket CreateTunedSocket()
+    {
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+            SendBufferSize = 2 * 1024 * 1024,
+            ReceiveBufferSize = 1024 * 1024
+        };
+        return socket;
+    }
+
+    private sealed record ChunkWorkItem(int FileId, string FileName, long Offset, int Length, long ChunkId);
+
+    private sealed class LaneState(int laneIndex)
+    {
+        private long _chunkId;
+        private string _fileName = "";
+        private long _chunkLength;
+        private long _chunkSent;
+        private long _lastSnapshotSent;
+        private long _cumulativeBytes;
+        private long _lastCumulativeBytes;
+        private bool _active;
+
+        public void BeginChunk(long chunkId, string fileName, long length)
+        {
+            Volatile.Write(ref _chunkId, chunkId);
+            Volatile.Write(ref _fileName, fileName);
+            Volatile.Write(ref _chunkLength, length);
+            Volatile.Write(ref _chunkSent, 0);
+            Volatile.Write(ref _active, true);
+        }
+
+        public void AddBytes(int count)
+        {
+            Interlocked.Add(ref _chunkSent, count);
+            Interlocked.Add(ref _cumulativeBytes, count);
+        }
+
+        public void CompleteChunk() => Volatile.Write(ref _chunkSent, Volatile.Read(ref _chunkLength));
+        public void SetIdle() => Volatile.Write(ref _active, false);
+
+        public LaneProgress Snapshot(double dt)
+        {
+            long cum = Volatile.Read(ref _cumulativeBytes);
+            double bps = dt > 0 ? Math.Max(0, (cum - _lastCumulativeBytes) / dt) : 0;
+            _lastCumulativeBytes = cum;
+
+            long len = Volatile.Read(ref _chunkLength);
+            long sent = Volatile.Read(ref _chunkSent);
+            _ = _lastSnapshotSent;
+            _lastSnapshotSent = sent;
+
+            int pct = len > 0 ? (int)Math.Clamp(sent * 100.0 / len, 0, 100) : 100;
+            return new LaneProgress(
+                laneIndex,
+                Volatile.Read(ref _chunkId),
+                Volatile.Read(ref _fileName),
+                pct,
+                bps,
+                Volatile.Read(ref _active));
+        }
+    }
+}

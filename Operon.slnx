@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Operon.Android/Operon.Android.csproj" />
+    <Project Path="src/Operon.Core/Operon.Core.csproj" />
+    <Project Path="src/Operon.Desktop/Operon.Desktop.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Operon.Core.Tests/Operon.Core.Tests.csproj" />
+  </Folder>
+</Solution>

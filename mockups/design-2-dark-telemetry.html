@@ -1,0 +1,1033 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Operon — Dark Minimalist Telemetry (Утверждаемый макет)</title>
+  <style>
+    :root {
+      --bg-canvas: #07090d;
+      --win-bg: #0e121a;
+      --surface: #141a26;
+      --surface-hover: #1a2232;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-bright: rgba(56, 189, 248, 0.45);
+      --text: #f1f5f9;
+      --text-dim: #94a3b8;
+      --text-mute: #64748b;
+      --cyan: #38bdf8;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+      --cyan-soft: rgba(56, 189, 248, 0.12);
+      --emerald-soft: rgba(16, 185, 129, 0.12);
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      --sans: "Inter", "Segoe UI", system-ui, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--sans);
+      background:
+        radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.08), transparent 50%),
+        linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+        var(--bg-canvas);
+      background-size: 100% 100%, 28px 28px, 28px 28px, 100% 100%;
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 24px 16px 40px;
+      gap: 22px;
+    }
+
+    /* Тулбар предпросмотра */
+    .preview-toolbar {
+      background: rgba(20, 26, 38, 0.88);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 10px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+    }
+    .preview-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-dim);
+      padding: 0 8px 0 6px;
+    }
+    .state-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-dim);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .state-btn:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
+    .state-btn.active { background: var(--cyan); color: #041019; font-weight: 700; }
+
+    /* Сцена: ПК + Android */
+    .stage {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: center;
+      gap: 28px;
+      width: 100%;
+      max-width: 920px;
+    }
+
+    /* Окно ПК-приложения */
+    .widget {
+      width: 510px;
+      max-width: 100%;
+      background: var(--win-bg);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: 0 30px 80px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.03);
+      overflow: hidden;
+    }
+
+    .widget-header {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      background: var(--emerald);
+      box-shadow: 0 0 12px var(--emerald);
+    }
+    .brand-dot.idle { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+    .brand-name { font-size: 14px; font-weight: 700; letter-spacing: 0.02em; }
+    .net-chip {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--cyan);
+      background: var(--cyan-soft);
+      padding: 4px 8px;
+      border-radius: 6px;
+    }
+
+    /* Полоса устройств */
+    .device-strip {
+      padding: 12px 16px;
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.015);
+    }
+    .device-pill {
+      flex: 1;
+      min-width: 195px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .device-pill:hover { background: var(--surface-hover); }
+    .device-pill.selected {
+      border-color: var(--cyan);
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.12), rgba(16, 185, 129, 0.06));
+      box-shadow: 0 0 20px rgba(56, 189, 248, 0.08);
+    }
+    .pill-status {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--emerald);
+      flex-shrink: 0;
+    }
+    .pill-status.new { background: var(--amber); }
+    .pill-title { font-size: 13px; font-weight: 600; }
+    .pill-sub {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--text-dim);
+      margin-top: 2px;
+    }
+
+    .body { padding: 16px; }
+
+    /* Пустой поиск */
+    .scan-box {
+      padding: 38px 20px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    .scan-ring {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      border: 2px solid rgba(56, 189, 248, 0.25);
+      border-top-color: var(--cyan);
+      animation: spin 1s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Dropzone */
+    .drop-area {
+      min-height: 224px;
+      border-radius: 12px;
+      border: 1.5px dashed rgba(148, 163, 184, 0.28);
+      background:
+        radial-gradient(circle at 50% 50%, rgba(56, 189, 248, 0.05), transparent 70%),
+        var(--surface);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+      gap: 12px;
+      transition: all 0.16s ease;
+    }
+    .drop-area.dragover {
+      border-color: var(--cyan);
+      background: rgba(56, 189, 248, 0.1);
+      box-shadow: inset 0 0 30px rgba(56, 189, 248, 0.15);
+      transform: scale(0.99);
+    }
+    .drop-glyph {
+      width: 48px;
+      height: 48px;
+      border-radius: 14px;
+      background: var(--cyan-soft);
+      color: var(--cyan);
+      display: grid;
+      place-items: center;
+    }
+    .btn-row { display: flex; gap: 8px; margin-top: 4px; }
+    .btn {
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #1e2636;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .btn:hover { background: #263145; }
+    .btn-accent {
+      background: var(--cyan);
+      color: #041019;
+      border-color: var(--cyan);
+      font-weight: 700;
+    }
+    .btn-accent:hover { filter: brightness(1.08); }
+
+    /* Телеметрия передачи */
+    .telemetry-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .metrics-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+    .metric-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .metric-label { font-size: 11px; color: var(--text-mute); }
+    .metric-value {
+      font-family: var(--mono);
+      font-size: 17px;
+      font-weight: 700;
+      margin-top: 3px;
+      font-variant-numeric: tabular-nums;
+    }
+    .metric-value.cyan { color: var(--cyan); }
+    .metric-value.emerald { color: var(--emerald); }
+
+    /* Шкала общего прогресса */
+    .overall-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .overall-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 11.5px;
+    }
+    .overall-title { font-weight: 600; color: var(--text); }
+    .overall-stats {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .overall-track {
+      height: 8px;
+      background: rgba(255, 255, 255, 0.06);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .overall-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--cyan), var(--emerald));
+      border-radius: 999px;
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.35);
+      transition: width 0.2s ease;
+    }
+
+    /* Потоки и прогресс чанков */
+    .streams-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .streams-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-dim);
+      font-family: var(--mono);
+      padding-bottom: 2px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    }
+    .lane {
+      display: grid;
+      grid-template-columns: 112px 1fr 104px;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+    .lane-id {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .lane-tag {
+      color: var(--text-dim);
+      font-weight: 600;
+    }
+    .chunk-badge {
+      font-size: 9.5px;
+      color: var(--cyan);
+      background: rgba(56, 189, 248, 0.1);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    .lane-bar-bg {
+      height: 6px;
+      background: rgba(255, 255, 255, 0.06);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .lane-bar-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #0284c7, var(--cyan), var(--emerald));
+      border-radius: 999px;
+      transition: width 0.16s linear;
+    }
+    .lane-right {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      color: var(--text-dim);
+    }
+    .lane-right b { color: var(--text); font-weight: 600; }
+
+    /* Мини-список очереди файлов */
+    .queue-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 92px;
+      overflow-y: auto;
+    }
+    .queue-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      gap: 8px;
+    }
+    .queue-name {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--text-dim);
+    }
+    .queue-name.active { color: var(--text); font-weight: 600; }
+    .queue-state {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--text-mute);
+      flex-shrink: 0;
+    }
+    .queue-state.done { color: var(--emerald); }
+    .queue-state.sending { color: var(--cyan); }
+
+    /* PIN */
+    .pin-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 22px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    .pin-code {
+      font-family: var(--mono);
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 8px;
+      color: var(--cyan);
+      background: #0a0d14;
+      padding: 10px 18px;
+      border-radius: 10px;
+      border: 1px solid var(--border-bright);
+    }
+
+    .footer {
+      padding: 10px 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--text-mute);
+    }
+
+    /* =======================================================
+       ПРЕВЬЮ ANDROID (Шторка + Уведомление прогресса)
+       ======================================================= */
+    .android-shell {
+      width: 320px;
+      max-width: 100%;
+      background: #101319;
+      color: #e6e8ee;
+      border-radius: 28px;
+      padding: 16px;
+      border: 2px solid rgba(255, 255, 255, 0.1);
+      box-shadow: 0 26px 60px rgba(0, 0, 0, 0.65);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .android-topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--text-dim);
+      padding: 0 4px;
+    }
+    .qs-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .qs-tile {
+      border-radius: 18px;
+      padding: 11px 12px;
+      background: #1c212c;
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .qs-tile.active {
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(16, 185, 129, 0.2));
+      border-color: rgba(56, 189, 248, 0.5);
+      color: #fff;
+    }
+    .qs-title { font-size: 12px; font-weight: 600; line-height: 1.15; }
+    .qs-sub { font-size: 10px; color: var(--text-dim); margin-top: 2px; font-family: var(--mono); }
+    .qs-tile.active .qs-sub { color: #bae6fd; }
+
+    /* Системное уведомление Android */
+    .android-notif {
+      background: #181d27;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 18px;
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .notif-app-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10.5px;
+      color: var(--text-dim);
+    }
+    .notif-app-name {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--cyan);
+      font-weight: 600;
+    }
+    .notif-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .notif-sub {
+      font-size: 11px;
+      color: var(--text-dim);
+      line-height: 1.35;
+      font-family: var(--mono);
+    }
+    .notif-progress-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-top: 2px;
+    }
+    .notif-progress-track {
+      height: 5px;
+      background: rgba(255, 255, 255, 0.1);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .notif-progress-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--cyan), var(--emerald));
+      border-radius: 999px;
+      transition: width 0.2s ease;
+    }
+    .notif-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 12px;
+      margin-top: 2px;
+    }
+    .notif-action-btn {
+      border: none;
+      background: transparent;
+      color: var(--cyan);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 2px 4px;
+    }
+    .notif-action-btn.danger { color: var(--rose); }
+    .android-idle-note {
+      font-size: 11px;
+      color: var(--text-mute);
+      text-align: center;
+      padding: 14px 8px;
+      border: 1px dashed rgba(255, 255, 255, 0.08);
+      border-radius: 14px;
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+
+  <div class="preview-toolbar">
+    <span class="preview-label">Состояния макета (Dark Telemetry v2):</span>
+    <button class="state-btn" data-state="searching">Поиск BLE</button>
+    <button class="state-btn" data-state="ready">Готов к сбросу</button>
+    <button class="state-btn" data-state="dragover">Drag Over</button>
+    <button class="state-btn" data-state="pairing">PIN-спаривание</button>
+    <button class="state-btn active" data-state="transfer">Передача (Общий + Чанки)</button>
+    <button class="state-btn" data-state="done">Завершено</button>
+  </div>
+
+  <div class="stage">
+    <!-- ПК-клиент -->
+    <div class="widget">
+      <div class="widget-header">
+        <div class="brand">
+          <div class="brand-dot" id="header-dot"></div>
+          <span class="brand-name">OPERON</span>
+        </div>
+        <div class="net-chip" id="net-chip">TRANSFERRING • 6×TCP+TLS</div>
+      </div>
+
+      <div class="device-strip" id="device-strip">
+        <div class="device-pill selected" data-name="Pixel 9 Pro">
+          <div class="pill-status"></div>
+          <div>
+            <div class="pill-title">Pixel 9 Pro</div>
+            <div class="pill-sub">192.168.1.42 • Paired</div>
+          </div>
+        </div>
+        <div class="device-pill" data-name="Galaxy S24">
+          <div class="pill-status new"></div>
+          <div>
+            <div class="pill-title">Galaxy S24</div>
+            <div class="pill-sub">192.168.1.78 • PIN</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="body">
+        <!-- Поиск BLE -->
+        <div id="view-search" class="scan-box hidden">
+          <div class="scan-ring"></div>
+          <div style="font-size: 13.5px; font-weight: 600;">Сканирование BLE-маячков…</div>
+          <div style="font-size: 12px; color: var(--text-dim); max-width: 320px;">
+            Нажмите плитку <b>Operon</b> в шторке Android, чтобы телефон передал свой LAN IP и порт по BLE.
+          </div>
+        </div>
+
+        <!-- Drop Area -->
+        <div id="view-drop" class="drop-area hidden">
+          <div class="drop-glyph">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <div style="font-size: 14.5px; font-weight: 700;">Бросьте файлы или папки сюда</div>
+          <div style="font-size: 12px; color: var(--text-dim);" id="drop-target-text">
+            Цель: <b style="color: var(--text);">Pixel 9 Pro</b> • Сохранение в Download/Operon
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-accent" id="btn-choose">Выбрать файлы</button>
+            <button class="btn" id="btn-sim">Симуляция 1.42 ГБ</button>
+          </div>
+          <input type="file" id="file-input" multiple class="hidden" />
+        </div>
+
+        <!-- PIN -->
+        <div id="view-pin" class="pin-box hidden">
+          <div style="font-size: 14px; font-weight: 700;">Подтвердите PIN для Galaxy S24</div>
+          <div style="font-size: 12px; color: var(--text-dim);">
+            Сверьте одноразовый код из уведомления Android (защита TLS от перехвата)
+          </div>
+          <div class="pin-code">482 917</div>
+          <div class="btn-row">
+            <button class="btn" id="btn-pin-back">Назад</button>
+            <button class="btn btn-accent" id="btn-pin-ok">Доверять и отправить</button>
+          </div>
+        </div>
+
+        <!-- Телеметрия передачи -->
+        <div id="view-telemetry" class="telemetry-panel">
+          <!-- Ключевые метрики -->
+          <div class="metrics-row">
+            <div class="metric-box">
+              <div class="metric-label">Скорость LAN</div>
+              <div class="metric-value cyan" id="m-speed">118.4 MB/s</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Общий прогресс</div>
+              <div class="metric-value emerald" id="m-pct">68%</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">Осталось</div>
+              <div class="metric-value" id="m-eta">3.8s</div>
+            </div>
+          </div>
+
+          <!-- Шкала общего прогресса -->
+          <div class="overall-box">
+            <div class="overall-head">
+              <span class="overall-title" id="overall-title">Передача на Pixel 9 Pro • 3 файла</span>
+              <span class="overall-stats" id="m-bytes">0.96 / 1.42 GB</span>
+            </div>
+            <div class="overall-track">
+              <div class="overall-fill" id="overall-fill" style="width: 68%;"></div>
+            </div>
+          </div>
+
+          <!-- 6 потоков с прогрессом каждого чанка и скоростью -->
+          <div class="streams-box">
+            <div class="streams-head">
+              <span>STREAMS: 6×TLS1.3 (CHUNK 4 MB)</span>
+              <span id="m-file">video_4k_60fps.mp4</span>
+            </div>
+            <div class="lane">
+              <div class="lane-id"><span class="lane-tag">TCP #1</span><span class="chunk-badge" id="c1">#142</span></div>
+              <div class="lane-bar-bg"><div class="lane-bar-fill" id="l1" style="width: 74%"></div></div>
+              <div class="lane-right"><b id="p1">74%</b> • <span id="s1">20.1 MB/s</span></div>
+            </div>
+            <div class="lane">
+              <div class="lane-id"><span class="lane-tag">TCP #2</span><span class="chunk-badge" id="c2">#143</span></div>
+              <div class="lane-bar-bg"><div class="lane-bar-fill" id="l2" style="width: 48%"></div></div>
+              <div class="lane-right"><b id="p2">48%</b> • <span id="s2">19.4 MB/s</span></div>
+            </div>
+            <div class="lane">
+              <div class="lane-id"><span class="lane-tag">TCP #3</span><span class="chunk-badge" id="c3">#144</span></div>
+              <div class="lane-bar-bg"><div class="lane-bar-fill" id="l3" style="width: 91%"></div></div>
+              <div class="lane-right"><b id="p3">91%</b> • <span id="s3">21.0 MB/s</span></div>
+            </div>
+            <div class="lane">
+              <div class="lane-id"><span class="lane-tag">TCP #4</span><span class="chunk-badge" id="c4">#145</span></div>
+              <div class="lane-bar-bg"><div class="lane-bar-fill" id="l4" style="width: 26%"></div></div>
+              <div class="lane-right"><b id="p4">26%</b> • <span id="s4">18.9 MB/s</span></div>
+            </div>
+            <div class="lane">
+              <div class="lane-id"><span class="lane-tag">TCP #5</span><span class="chunk-badge" id="c5">#146</span></div>
+              <div class="lane-bar-bg"><div class="lane-bar-fill" id="l5" style="width: 63%"></div></div>
+              <div class="lane-right"><b id="p5">63%</b> • <span id="s5">19.8 MB/s</span></div>
+            </div>
+            <div class="lane">
+              <div class="lane-id"><span class="lane-tag">TCP #6</span><span class="chunk-badge" id="c6">#147</span></div>
+              <div class="lane-bar-bg"><div class="lane-bar-fill" id="l6" style="width: 39%"></div></div>
+              <div class="lane-right"><b id="p6">39%</b> • <span id="s6">19.2 MB/s</span></div>
+            </div>
+          </div>
+
+          <!-- Очередь файлов -->
+          <div class="queue-box" id="queue-box">
+            <div class="queue-row">
+              <span class="queue-name">build_release_signed.apk (84 MB)</span>
+              <span class="queue-state done">✓ Готово</span>
+            </div>
+            <div class="queue-row">
+              <span class="queue-name active">video_4k_60fps.mp4 (1.10 GB)</span>
+              <span class="queue-state sending" id="q-active">68%</span>
+            </div>
+            <div class="queue-row">
+              <span class="queue-name">Photos_RAW/ (42 файла • 240 MB)</span>
+              <span class="queue-state">В очереди</span>
+            </div>
+          </div>
+
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span style="font-family: var(--mono); font-size: 11px; color: var(--text-dim);">XxHash64 • RandomAccess I/O</span>
+            <button class="btn" id="btn-abort">Остановить</button>
+          </div>
+        </div>
+
+        <!-- Завершено -->
+        <div id="view-done" class="pin-box hidden">
+          <div class="drop-glyph" style="background: var(--emerald-soft); color: var(--emerald);">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <polyline points="20 6 9 17 4 12"/>
+            </svg>
+          </div>
+          <div style="font-size: 15px; font-weight: 700;">Доставлено за 12.1 сек</div>
+          <div style="font-family: var(--mono); font-size: 11.5px; color: var(--text-dim);">
+            1.42 GB • Avg 117.3 MB/s • XxHash64 Verified
+          </div>
+          <button class="btn btn-accent" id="btn-more">Отправить ещё</button>
+        </div>
+      </div>
+
+      <div class="footer">
+        <span>BLE DISCOVERY + LAN DATA</span>
+        <span>NET10 • ZERO-REASSEMBLY</span>
+      </div>
+    </div>
+
+    <!-- Android: Плитка Quick Settings + Системное уведомление прогресса -->
+    <div class="android-shell">
+      <div class="android-topbar">
+        <span>12:00 • Pixel 9 Pro</span>
+        <span>Wi-Fi 6 • BLE</span>
+      </div>
+
+      <div class="qs-row">
+        <div class="qs-tile">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>
+          </svg>
+          <div>
+            <div class="qs-title">Wi-Fi</div>
+            <div class="qs-sub">Home_5G</div>
+          </div>
+        </div>
+        <div class="qs-tile active" id="android-tile" title="Нажмите, чтобы включить/выключить приёмник">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3">
+            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+          </svg>
+          <div>
+            <div class="qs-title">Operon</div>
+            <div class="qs-sub" id="android-tile-sub">Приём: ВКЛ</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Уведомление: выключено -->
+      <div id="notif-off" class="android-idle-note hidden">
+        Сервис выключен (0% батареи).<br/>Нажмите плитку <b>Operon</b>, чтобы принять файлы.
+      </div>
+
+      <!-- Уведомление: ожидание -->
+      <div id="notif-ready" class="android-notif hidden">
+        <div class="notif-app-row">
+          <span class="notif-app-name">⚡ Operon • Готов к приёму</span>
+          <span>сейчас</span>
+        </div>
+        <div class="notif-title">Ожидание отправки с ПК</div>
+        <div class="notif-sub">BLE активен • LAN :51842 • автовыкл 09:45</div>
+        <div class="notif-actions">
+          <button class="notif-action-btn danger" id="btn-notif-off">Выключить</button>
+        </div>
+      </div>
+
+      <!-- Уведомление: PIN -->
+      <div id="notif-pin" class="android-notif hidden">
+        <div class="notif-app-row">
+          <span class="notif-app-name">🔐 Operon • Новое устройство</span>
+          <span>сейчас</span>
+        </div>
+        <div class="notif-title">Код спаривания: 482 917</div>
+        <div class="notif-sub">Введите этот PIN на ПК (DESKTOP-HOME) для добавления в доверенные</div>
+      </div>
+
+      <!-- Уведомление: живой прогресс приёма -->
+      <div id="notif-transfer" class="android-notif">
+        <div class="notif-app-row">
+          <span class="notif-app-name">⚡ Operon • Приём файлов</span>
+          <span id="a-speed" style="font-family: var(--mono); color: var(--emerald);">118.4 MB/s</span>
+        </div>
+        <div class="notif-title" id="a-title">Приём: video_4k_60fps.mp4</div>
+        <div class="notif-sub" id="a-sub">0.96 / 1.42 GB (68%) • ~3.8s • 6 потоков</div>
+        <div class="notif-progress-wrap">
+          <div class="notif-progress-track">
+            <div class="notif-progress-fill" id="a-bar" style="width: 68%;"></div>
+          </div>
+        </div>
+        <div class="notif-actions">
+          <button class="notif-action-btn danger" id="btn-notif-cancel">Отмена</button>
+        </div>
+      </div>
+
+      <!-- Уведомление: завершено -->
+      <div id="notif-done" class="android-notif hidden">
+        <div class="notif-app-row">
+          <span class="notif-app-name" style="color: var(--emerald);">✓ Operon • Получено</span>
+          <span>только что</span>
+        </div>
+        <div class="notif-title">Принято 3 файла (1.42 GB)</div>
+        <div class="notif-sub">Сохранено в Download/Operon • 117.3 MB/s</div>
+        <div class="notif-actions">
+          <button class="notif-action-btn">Открыть папку</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const buttons = document.querySelectorAll('.state-btn');
+    const strip = document.getElementById('device-strip');
+    const headerDot = document.getElementById('header-dot');
+    const netChip = document.getElementById('net-chip');
+    const viewSearch = document.getElementById('view-search');
+    const viewDrop = document.getElementById('view-drop');
+    const viewPin = document.getElementById('view-pin');
+    const viewTel = document.getElementById('view-telemetry');
+    const viewDone = document.getElementById('view-done');
+    const fileInput = document.getElementById('file-input');
+
+    const androidTile = document.getElementById('android-tile');
+    const androidTileSub = document.getElementById('android-tile-sub');
+    const notifs = {
+      off: document.getElementById('notif-off'),
+      ready: document.getElementById('notif-ready'),
+      pin: document.getElementById('notif-pin'),
+      transfer: document.getElementById('notif-transfer'),
+      done: document.getElementById('notif-done')
+    };
+
+    let timer = null;
+    let activeTargetName = 'Pixel 9 Pro';
+    let currentFileName = 'video_4k_60fps.mp4';
+    const laneProgress = [74, 48, 91, 26, 63, 39];
+    const laneChunks = [142, 143, 144, 145, 146, 147];
+    let nextChunkId = 148;
+
+    function showAndroidNotif(key) {
+      Object.values(notifs).forEach(n => n.classList.add('hidden'));
+      notifs[key].classList.remove('hidden');
+      const isOn = key !== 'off';
+      androidTile.classList.toggle('active', isOn);
+      androidTileSub.textContent = !isOn ? 'Выключен' : key === 'transfer' ? 'Приём 68%...' : 'Приём: ВКЛ';
+    }
+
+    function setState(state) {
+      clearInterval(timer);
+      buttons.forEach(b => b.classList.toggle('active', b.dataset.state === state));
+      [viewSearch, viewDrop, viewPin, viewTel, viewDone].forEach(el => el.classList.add('hidden'));
+      viewDrop.classList.remove('dragover');
+      strip.classList.toggle('hidden', state === 'searching');
+      headerDot.classList.toggle('idle', state === 'searching');
+
+      if (state === 'searching') {
+        viewSearch.classList.remove('hidden');
+        netChip.textContent = 'BLE SCANNING…';
+        showAndroidNotif('off');
+      } else if (state === 'ready') {
+        viewDrop.classList.remove('hidden');
+        netChip.textContent = 'BLE READY • 6×TCP+TLS';
+        showAndroidNotif('ready');
+      } else if (state === 'dragover') {
+        viewDrop.classList.remove('hidden');
+        viewDrop.classList.add('dragover');
+        netChip.textContent = 'DROP TO SEND';
+        showAndroidNotif('ready');
+      } else if (state === 'pairing') {
+        viewPin.classList.remove('hidden');
+        netChip.textContent = 'TLS HANDSHAKE • PIN';
+        showAndroidNotif('pin');
+      } else if (state === 'transfer') {
+        viewTel.classList.remove('hidden');
+        netChip.textContent = 'TRANSFERRING • 6×TCP+TLS';
+        document.getElementById('overall-title').textContent = `Передача на ${activeTargetName} • 3 файла`;
+        showAndroidNotif('transfer');
+        runTelemetry();
+      } else if (state === 'done') {
+        viewDone.classList.remove('hidden');
+        netChip.textContent = 'VERIFIED • XXHASH64';
+        showAndroidNotif('done');
+      }
+    }
+
+    function runTelemetry() {
+      let pct = 14;
+      timer = setInterval(() => {
+        pct = Math.min(100, pct + 4.2 + Math.random() * 2.5);
+        let totalSpeed = 0;
+
+        for (let i = 0; i < 6; i++) {
+          const speed = 17.8 + Math.random() * 4.4;
+          totalSpeed += speed;
+          laneProgress[i] += 18 + Math.random() * 22;
+          if (laneProgress[i] >= 100) {
+            laneProgress[i] = Math.round(Math.random() * 18);
+            laneChunks[i] = nextChunkId++;
+          }
+          const idx = i + 1;
+          const cp = Math.min(99, Math.round(laneProgress[i]));
+          document.getElementById('c' + idx).textContent = '#' + laneChunks[i];
+          document.getElementById('l' + idx).style.width = cp + '%';
+          document.getElementById('p' + idx).textContent = cp + '%';
+          document.getElementById('s' + idx).textContent = speed.toFixed(1) + ' MB/s';
+        }
+
+        const pctRounded = Math.round(pct);
+        const sentGb = ((1.42 * pct) / 100).toFixed(2);
+        const eta = pct >= 100 ? '0.0s' : ((100 - pct) * 0.11).toFixed(1) + 's';
+        const speedStr = totalSpeed.toFixed(1) + ' MB/s';
+
+        // ПК UI
+        document.getElementById('m-speed').textContent = speedStr;
+        document.getElementById('m-pct').textContent = pctRounded + '%';
+        document.getElementById('m-eta').textContent = eta;
+        document.getElementById('m-bytes').textContent = `${sentGb} / 1.42 GB`;
+        document.getElementById('overall-fill').style.width = pctRounded + '%';
+        document.getElementById('q-active').textContent = pctRounded + '%';
+
+        // Android Notification UI
+        androidTileSub.textContent = `Приём ${pctRounded}%`;
+        document.getElementById('a-speed').textContent = speedStr;
+        document.getElementById('a-title').textContent = `Приём: ${currentFileName}`;
+        document.getElementById('a-sub').textContent = `${sentGb} / 1.42 GB (${pctRounded}%) • ~${eta} • 6 потоков`;
+        document.getElementById('a-bar').style.width = pctRounded + '%';
+
+        if (pct >= 100) {
+          clearInterval(timer);
+          setTimeout(() => setState('done'), 380);
+        }
+      }, 240);
+    }
+
+    buttons.forEach(b => b.addEventListener('click', () => setState(b.dataset.state)));
+
+    document.querySelectorAll('.device-pill').forEach(p => {
+      p.addEventListener('click', () => {
+        document.querySelectorAll('.device-pill').forEach(x => x.classList.remove('selected'));
+        p.classList.add('selected');
+        activeTargetName = p.dataset.name;
+        document.getElementById('drop-target-text').innerHTML = `Цель: <b style="color: var(--text);">${activeTargetName}</b> • Сохранение в Download/Operon`;
+      });
+    });
+
+    viewDrop.addEventListener('dragover', e => { e.preventDefault(); viewDrop.classList.add('dragover'); });
+    viewDrop.addEventListener('dragleave', () => viewDrop.classList.remove('dragover'));
+    viewDrop.addEventListener('drop', e => {
+      e.preventDefault();
+      viewDrop.classList.remove('dragover');
+      if (e.dataTransfer.files?.length) {
+        currentFileName = e.dataTransfer.files[0].name;
+        document.getElementById('m-file').textContent = currentFileName;
+      }
+      setState('transfer');
+    });
+
+    document.getElementById('btn-choose').addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files?.length) {
+        currentFileName = fileInput.files[0].name;
+        document.getElementById('m-file').textContent = currentFileName;
+        setState('transfer');
+      }
+    });
+    document.getElementById('btn-sim').addEventListener('click', () => setState('transfer'));
+    document.getElementById('btn-abort').addEventListener('click', () => setState('ready'));
+    document.getElementById('btn-more').addEventListener('click', () => setState('ready'));
+    document.getElementById('btn-pin-back').addEventListener('click', () => setState('ready'));
+    document.getElementById('btn-pin-ok').addEventListener('click', () => setState('transfer'));
+    document.getElementById('btn-notif-cancel').addEventListener('click', () => setState('ready'));
+    document.getElementById('btn-notif-off').addEventListener('click', () => setState('searching'));
+    androidTile.addEventListener('click', () => {
+      const isActive = androidTile.classList.contains('active');
+      setState(isActive ? 'searching' : 'ready');
+    });
+
+    // Запускаем живую телеметрию сразу при открытии в состоянии "transfer"
+    runTelemetry();
+  </script>
+</body>
+</html>

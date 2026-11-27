@@ -1,0 +1,328 @@
+﻿using System.Collections.ObjectModel;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using Microsoft.Win32;
+using Operon.Core.Security;
+using Operon.Core.Transfer;
+using Operon.Desktop.Discovery;
+
+namespace Operon.Desktop;
+
+public partial class MainWindow : Window
+{
+    private readonly DeviceIdentity _identity;
+    private readonly FileTrustStore _trustStore;
+    private readonly DeviceDiscoveryService _discovery;
+    private readonly HighSpeedSender _sender;
+
+    private readonly ObservableCollection<DeviceItemVm> _deviceItems = new();
+    private readonly ObservableCollection<LaneItemVm> _laneItems = new();
+
+    private DiscoveredDevice? _selectedDevice;
+    private CancellationTokenSource? _transferCts;
+    private TaskCompletionSource<string?>? _pinTcs;
+    private bool _isTransferring;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+
+        string dataDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Operon");
+
+        _identity = DeviceIdentity.LoadOrCreate(Path.Combine(dataDir, "desktop.pfx"), Environment.MachineName);
+        _trustStore = new FileTrustStore(Path.Combine(dataDir, "trusted_peers.json"));
+        _sender = new HighSpeedSender(_identity, _trustStore, Environment.MachineName);
+
+        DevicesItemsControl.ItemsSource = _deviceItems;
+        LanesItemsControl.ItemsSource = _laneItems;
+
+        _discovery = new DeviceDiscoveryService();
+        _discovery.DevicesUpdated += OnDevicesUpdated;
+        _discovery.Start();
+
+        FooterLeftText.Text = _discovery.IsBleAvailable
+            ? "BLE WATCHER + LAN PROBE ACTIVE"
+            : "LAN PROBE ACTIVE (NO BLE RADIO)";
+    }
+
+    private void OnDevicesUpdated(IReadOnlyList<DiscoveredDevice> devices)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (_selectedDevice is not null)
+            {
+                _selectedDevice = devices.FirstOrDefault(d => d.FingerprintPrefixHex == _selectedDevice.FingerprintPrefixHex)
+                                  ?? devices.FirstOrDefault();
+            }
+            else
+            {
+                _selectedDevice = devices.FirstOrDefault();
+            }
+
+            _deviceItems.Clear();
+            foreach (var d in devices)
+            {
+                bool isSelected = _selectedDevice?.FingerprintPrefixHex == d.FingerprintPrefixHex;
+                _deviceItems.Add(new DeviceItemVm(d, isSelected));
+            }
+
+            DeviceStripBorder.Visibility = devices.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+            if (!_isTransferring && ViewPin.Visibility != Visibility.Visible && ViewDone.Visibility != Visibility.Visible)
+            {
+                if (_selectedDevice is null)
+                {
+                    ViewSearch.Visibility = Visibility.Visible;
+                    ViewDrop.Visibility = Visibility.Collapsed;
+                    NetChipText.Text = "BLE SCANNING...";
+                    StatusSquare.Background = (Brush)FindResource("AmberBrush");
+                }
+                else
+                {
+                    ViewSearch.Visibility = Visibility.Collapsed;
+                    ViewDrop.Visibility = Visibility.Visible;
+                    NetChipText.Text = "BLE READY • 6×TCP+TLS";
+                    StatusSquare.Background = (Brush)FindResource("EmeraldBrush");
+                    DropTargetText.Text = $"Цель: {_selectedDevice.DeviceName} ({_selectedDevice.IpAddress}) • Download/Operon";
+                }
+            }
+        });
+    }
+
+    private void DeviceCard_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_isTransferring || sender is not FrameworkElement { DataContext: DeviceItemVm vm })
+            return;
+
+        _selectedDevice = vm.Device;
+        var current = _deviceItems.Select(i => i.Device).ToList();
+        OnDevicesUpdated(current);
+    }
+
+    private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ButtonState == MouseButtonState.Pressed)
+            DragMove();
+    }
+
+    private void MinimizeButton_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+
+    private void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
+
+    private void Window_DragOver(object sender, DragEventArgs e)
+    {
+        if (_selectedDevice is null || _isTransferring)
+        {
+            e.Effects = DragDropEffects.None;
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        {
+            e.Effects = DragDropEffects.Copy;
+            ViewDrop.BorderBrush = (Brush)FindResource("CyanBrush");
+            ViewDrop.Background = new SolidColorBrush(Color.FromArgb(30, 56, 189, 248));
+        }
+        e.Handled = true;
+    }
+
+    private void Window_DragLeave(object sender, DragEventArgs e)
+    {
+        ViewDrop.BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2D3B53"));
+        ViewDrop.Background = (Brush)FindResource("SurfaceBrush");
+    }
+
+    private async void Window_Drop(object sender, DragEventArgs e)
+    {
+        Window_DragLeave(sender, e);
+        if (_selectedDevice is null || _isTransferring)
+            return;
+
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] paths && paths.Length > 0)
+            await StartTransferAsync(paths);
+    }
+
+    private async void PickFiles_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog { Multiselect = true, Title = "Выберите файлы для отправки" };
+        if (dlg.ShowDialog(this) == true && dlg.FileNames.Length > 0)
+            await StartTransferAsync(dlg.FileNames);
+    }
+
+    private async void PickFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "Выберите папку для отправки" };
+        if (dlg.ShowDialog(this) == true && !string.IsNullOrEmpty(dlg.FolderName))
+            await StartTransferAsync([dlg.FolderName]);
+    }
+
+    private async Task StartTransferAsync(IEnumerable<string> paths)
+    {
+        if (_selectedDevice is null || _isTransferring)
+            return;
+
+        var files = PathSanitizer.ExpandInputs(paths);
+        if (files.Count == 0)
+            return;
+
+        var target = _selectedDevice;
+        _isTransferring = true;
+        _transferCts = new CancellationTokenSource();
+
+        ShowOnlyView(ViewTelemetry);
+        NetChipText.Text = "TRANSFERRING • 6×TCP+TLS";
+        OverallTitleText.Text = $"Передача на {target.DeviceName} • {files.Count} файл(ов)";
+        OverallBytesText.Text = $"0 / {FormatBytes(files.Sum(f => f.Size))}";
+        OverallProgressBar.Value = 0;
+
+        var progress = new Progress<TransferProgressSnapshot>(UpdateTelemetryUi);
+
+        try
+        {
+            var result = await _sender.SendAsync(
+                target.IpAddress,
+                target.Port,
+                files,
+                requestPinAsync: RequestPinFromUserAsync,
+                progress: progress,
+                streamCount: HighSpeedSender.DefaultStreamCount,
+                chunkSize: HighSpeedSender.DefaultChunkSize,
+                cancellationToken: _transferCts.Token);
+
+            DoneTitleText.Text = $"Доставлено за {result.Elapsed.TotalSeconds:F1} сек";
+            DoneTitleText.Foreground = (Brush)FindResource("EmeraldBrush");
+            DoneSubText.Text = $"{result.FilesTransferred} файл(ов) • {FormatBytes(result.TotalBytes)} • Avg {FormatSpeed(result.AverageBytesPerSecond)} • XxHash64 Verified";
+            NetChipText.Text = "VERIFIED • XXHASH64";
+            ShowOnlyView(ViewDone);
+        }
+        catch (OperationCanceledException)
+        {
+            DoneTitleText.Text = "Передача отменена";
+            DoneTitleText.Foreground = (Brush)FindResource("AmberBrush");
+            DoneSubText.Text = "Соединение закрыто пользователем.";
+            ShowOnlyView(ViewDone);
+        }
+        catch (Exception ex)
+        {
+            DoneTitleText.Text = "Ошибка передачи";
+            DoneTitleText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F43F5E"));
+            DoneSubText.Text = ex.Message;
+            ShowOnlyView(ViewDone);
+        }
+        finally
+        {
+            _isTransferring = false;
+            _transferCts?.Dispose();
+            _transferCts = null;
+        }
+    }
+
+    private Task<string?> RequestPinFromUserAsync(string serverDeviceName, CancellationToken ct)
+    {
+        return Dispatcher.InvokeAsync(() =>
+        {
+            _pinTcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            ct.Register(() => _pinTcs.TrySetCanceled(ct));
+            PinTitleText.Text = $"Подтвердите PIN для {serverDeviceName}";
+            PinInputBox.Text = string.Empty;
+            NetChipText.Text = "TLS HANDSHAKE • PIN";
+            ShowOnlyView(ViewPin);
+            PinInputBox.Focus();
+            return _pinTcs.Task;
+        }).Task.Unwrap();
+    }
+
+    private void ConfirmPin_Click(object sender, RoutedEventArgs e)
+    {
+        ShowOnlyView(ViewTelemetry);
+        _pinTcs?.TrySetResult(PinInputBox.Text.Trim());
+    }
+
+    private void CancelPin_Click(object sender, RoutedEventArgs e)
+    {
+        _pinTcs?.TrySetResult(null);
+    }
+
+    private void AbortTransfer_Click(object sender, RoutedEventArgs e)
+    {
+        _transferCts?.Cancel();
+    }
+
+    private void ResetToReady_Click(object sender, RoutedEventArgs e)
+    {
+        ShowOnlyView(_selectedDevice is null ? ViewSearch : ViewDrop);
+        NetChipText.Text = _selectedDevice is null ? "BLE SCANNING..." : "BLE READY • 6×TCP+TLS";
+    }
+
+    private void UpdateTelemetryUi(TransferProgressSnapshot snap)
+    {
+        SpeedText.Text = FormatSpeed(snap.TotalBytesPerSecond);
+        PercentText.Text = $"{snap.Percent}%";
+        EtaText.Text = snap.EstimatedSecondsRemaining > 0.1 ? $"{snap.EstimatedSecondsRemaining:F1}s" : "0.0s";
+        OverallBytesText.Text = $"{FormatBytes(snap.BytesTransferred)} / {FormatBytes(snap.TotalBytes)}";
+        OverallProgressBar.Value = snap.Percent;
+        ActiveFileText.Text = snap.CurrentFileName;
+
+        _laneItems.Clear();
+        foreach (var lane in snap.Lanes)
+            _laneItems.Add(new LaneItemVm(lane));
+    }
+
+    private void ShowOnlyView(UIElement view)
+    {
+        ViewSearch.Visibility = Visibility.Collapsed;
+        ViewDrop.Visibility = Visibility.Collapsed;
+        ViewPin.Visibility = Visibility.Collapsed;
+        ViewTelemetry.Visibility = Visibility.Collapsed;
+        ViewDone.Visibility = Visibility.Collapsed;
+        view.Visibility = Visibility.Visible;
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        double mb = bytes / (1024.0 * 1024.0);
+        return mb >= 1024.0 ? $"{mb / 1024.0:F2} GB" : $"{mb:F1} MB";
+    }
+
+    private static string FormatSpeed(double bytesPerSec) => $"{bytesPerSec / (1024.0 * 1024.0):F1} MB/s";
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _transferCts?.Cancel();
+        _discovery.Dispose();
+        _identity.Dispose();
+        base.OnClosed(e);
+    }
+
+    private sealed class DeviceItemVm
+    {
+        public DiscoveredDevice Device { get; }
+        public string DeviceName => Device.DeviceName;
+        public string Subtitle => $"{Device.IpAddress}:{Device.Port} • {(Device.PairingRequired ? "PIN" : "Paired")}";
+        public Brush StatusBrush { get; }
+        public Brush CardBackground { get; }
+        public Brush CardBorder { get; }
+
+        public DeviceItemVm(DiscoveredDevice device, bool isSelected)
+        {
+            Device = device;
+            StatusBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(device.PairingRequired ? "#F59E0B" : "#10B981"));
+            CardBackground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(isSelected ? "#172538" : "#141A26"));
+            CardBorder = new SolidColorBrush((Color)ColorConverter.ConvertFromString(isSelected ? "#38BDF8" : "#243044"));
+        }
+    }
+
+    private sealed class LaneItemVm(LaneProgress lane)
+    {
+        public string LaneLabel => $"TCP #{lane.LaneIndex}";
+        public string ChunkLabel => lane.CurrentChunkId > 0 ? $"#{lane.CurrentChunkId}" : "--";
+        public int ChunkPercent => lane.ChunkPercent;
+        public string SpeedLabel => $"{lane.ChunkPercent}% • {lane.BytesPerSecond / (1024.0 * 1024.0):F1} MB/s";
+    }
+}

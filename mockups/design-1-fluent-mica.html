@@ -1,0 +1,887 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Operon — Макет 1: Windows 11 Fluent / Mica</title>
+  <style>
+    :root {
+      --bg-desktop: radial-gradient(circle at 20% 20%, #dbeafe 0%, #eff6ff 35%, #e0e7ff 70%, #f1f5f9 100%);
+      --mica-surface: rgba(248, 250, 252, 0.82);
+      --card-bg: rgba(255, 255, 255, 0.78);
+      --card-hover: rgba(255, 255, 255, 0.96);
+      --border-subtle: rgba(15, 23, 42, 0.08);
+      --border-strong: rgba(15, 23, 42, 0.14);
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --accent: #0067c0;
+      --accent-soft: rgba(0, 103, 192, 0.1);
+      --accent-hover: #005a9e;
+      --success: #0f7b0f;
+      --success-soft: rgba(15, 123, 15, 0.1);
+      --warning: #9d5d00;
+      --warning-soft: rgba(157, 93, 0, 0.1);
+      --shadow-win: 0 24px 60px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+      --radius-win: 12px;
+      --radius-card: 8px;
+      --font: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font);
+      background: var(--bg-desktop);
+      color: var(--text-primary);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 24px 16px 40px;
+      gap: 20px;
+    }
+
+    /* Панель предпросмотра состояний (вне окна приложения) */
+    .preview-toolbar {
+      background: rgba(255, 255, 255, 0.72);
+      backdrop-filter: blur(16px);
+      border: 1px solid var(--border-subtle);
+      border-radius: 999px;
+      padding: 6px 10px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+      max-width: 100%;
+    }
+    .preview-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      padding: 0 8px 0 6px;
+    }
+    .state-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .state-btn:hover { background: rgba(15, 23, 42, 0.05); color: var(--text-primary); }
+    .state-btn.active { background: var(--accent); color: #fff; }
+
+    /* Сцена: ПК-окно + мини-превью Android Quick Settings */
+    .stage {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: center;
+      gap: 28px;
+      width: 100%;
+      max-width: 880px;
+    }
+
+    /* Главное окно Windows 11 Mica */
+    .win-window {
+      width: 440px;
+      max-width: 100%;
+      background: var(--mica-surface);
+      backdrop-filter: blur(36px) saturate(150%);
+      -webkit-backdrop-filter: blur(36px) saturate(150%);
+      border: 1px solid rgba(255, 255, 255, 0.75);
+      outline: 1px solid var(--border-subtle);
+      border-radius: var(--radius-win);
+      box-shadow: var(--shadow-win);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Title bar */
+    .titlebar {
+      height: 44px;
+      padding: 0 8px 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      user-select: none;
+    }
+    .app-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .app-logo {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: linear-gradient(135deg, #0078d4, #005a9e);
+      display: grid;
+      place-items: center;
+      color: #fff;
+      box-shadow: 0 2px 6px rgba(0, 103, 192, 0.3);
+    }
+    .app-title { font-size: 13px; font-weight: 600; letter-spacing: -0.01em; }
+    .app-badge {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 2px 6px;
+      border-radius: 4px;
+    }
+
+    .win-controls { display: flex; align-items: center; gap: 2px; }
+    .win-btn {
+      width: 34px;
+      height: 28px;
+      border: none;
+      background: transparent;
+      border-radius: 6px;
+      color: var(--text-secondary);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+    }
+    .win-btn:hover { background: rgba(15, 23, 42, 0.06); color: var(--text-primary); }
+    .win-btn.close:hover { background: #c42b1c; color: #fff; }
+
+    /* Content */
+    .win-body {
+      padding: 6px 18px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    .scan-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #10b981;
+      position: relative;
+    }
+    .pulse-dot::after {
+      content: "";
+      position: absolute;
+      inset: -3px;
+      border-radius: 50%;
+      border: 1.5px solid #10b981;
+      animation: pulse 1.8s ease-out infinite;
+    }
+    @keyframes pulse {
+      0% { transform: scale(0.8); opacity: 0.9; }
+      100% { transform: scale(2.1); opacity: 0; }
+    }
+
+    /* Список устройств */
+    .device-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .device-card {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 11px 12px;
+      background: var(--card-bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .device-card:hover { background: var(--card-hover); border-color: var(--border-strong); }
+    .device-card.selected {
+      background: #fff;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent), 0 4px 12px rgba(0, 103, 192, 0.08);
+    }
+    .device-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 8px;
+      background: rgba(0, 103, 192, 0.08);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .device-info { flex: 1; min-width: 0; }
+    .device-name {
+      font-size: 13.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .device-meta {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 2px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .tag {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+    }
+    .tag-paired { background: var(--success-soft); color: var(--success); }
+    .tag-new { background: var(--warning-soft); color: var(--warning); }
+
+    .radio-indicator {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 1.5px solid var(--border-strong);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .device-card.selected .radio-indicator {
+      border-color: var(--accent);
+      border-width: 5px;
+    }
+
+    /* Пустое состояние поиска */
+    .empty-search {
+      padding: 28px 16px;
+      background: var(--card-bg);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card);
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    .radar-ring {
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      position: relative;
+    }
+    .radar-ring::after {
+      content: "";
+      position: absolute;
+      inset: -6px;
+      border-radius: 50%;
+      border: 1.5px solid var(--accent);
+      opacity: 0.4;
+      animation: pulse 2s ease-out infinite;
+    }
+
+    /* Dropzone */
+    .dropzone {
+      min-height: 184px;
+      border: 1.5px dashed rgba(15, 23, 42, 0.2);
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.56);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 20px;
+      gap: 10px;
+      transition: all 0.18s ease;
+      cursor: pointer;
+    }
+    .dropzone:hover {
+      background: rgba(255, 255, 255, 0.85);
+      border-color: rgba(0, 103, 192, 0.45);
+    }
+    .dropzone.dragover {
+      background: rgba(0, 103, 192, 0.08);
+      border: 2px dashed var(--accent);
+      transform: scale(0.99);
+    }
+    .drop-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+    }
+    .drop-title { font-size: 14px; font-weight: 600; }
+    .drop-sub { font-size: 12px; color: var(--text-muted); line-height: 1.4; }
+    .btn-row { display: flex; gap: 8px; margin-top: 4px; }
+    .btn {
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: #fff;
+      color: var(--text-primary);
+      cursor: pointer;
+      transition: background 0.12s ease;
+    }
+    .btn:hover { background: #f8fafc; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+
+    /* PIN карточка */
+    .pin-card {
+      background: #fff;
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      text-align: center;
+    }
+    .pin-inputs {
+      display: flex;
+      gap: 8px;
+    }
+    .pin-digit {
+      width: 38px;
+      height: 46px;
+      border-radius: 8px;
+      border: 1.5px solid var(--border-strong);
+      text-align: center;
+      font-size: 20px;
+      font-weight: 700;
+      font-family: inherit;
+      color: var(--text-primary);
+      background: #f8fafc;
+    }
+    .pin-digit:focus { outline: none; border-color: var(--accent); background: #fff; }
+
+    /* Панель активной передачи */
+    .transfer-card {
+      background: #fff;
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .transfer-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+    .speed-highlight {
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+    }
+    .progress-track {
+      height: 7px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #0078d4, #0ea5e9);
+      border-radius: 999px;
+      transition: width 0.25s ease;
+    }
+    .file-queue {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 120px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .queue-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      padding: 6px 8px;
+      background: #f8fafc;
+      border-radius: 6px;
+    }
+    .queue-name {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 240px;
+      font-weight: 500;
+    }
+    .queue-meta { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+
+    /* Footer статус-бар */
+    .win-footer {
+      padding: 10px 18px;
+      border-top: 1px solid var(--border-subtle);
+      background: rgba(255, 255, 255, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    /* Мини-превью Android Quick Settings (для контекста) */
+    .android-preview {
+      width: 290px;
+      background: #1c1b1f;
+      color: #e6e1e5;
+      border-radius: 26px;
+      padding: 18px 16px;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+      border: 3px solid #313033;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .android-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: #cac4d0;
+    }
+    .qs-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .qs-tile {
+      border-radius: 20px;
+      padding: 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: #313033;
+      color: #e6e1e5;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .qs-tile.active {
+      background: #d0bcff;
+      color: #381e72;
+    }
+    .qs-tile-title { font-weight: 600; font-size: 12px; line-height: 1.2; }
+    .qs-tile-sub { font-size: 10.5px; opacity: 0.8; margin-top: 2px; }
+    .android-notif {
+      background: #2b2930;
+      border-radius: 16px;
+      padding: 12px;
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .android-notif-head {
+      display: flex;
+      justify-content: space-between;
+      color: #d0bcff;
+      font-weight: 600;
+      font-size: 11px;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+
+  <!-- Панель переключения состояний макета -->
+  <div class="preview-toolbar">
+    <span class="preview-label">Состояния макета 1 (Fluent Mica):</span>
+    <button class="state-btn" data-state="searching">Поиск BLE</button>
+    <button class="state-btn active" data-state="ready">Готов к отправке</button>
+    <button class="state-btn" data-state="dragover">Drag Over</button>
+    <button class="state-btn" data-state="pairing">PIN-спаривание</button>
+    <button class="state-btn" data-state="transfer">Передача (LAN)</button>
+    <button class="state-btn" data-state="done">Готово</button>
+  </div>
+
+  <div class="stage">
+    <!-- Окно ПК-приложения -->
+    <div class="win-window">
+      <div class="titlebar">
+        <div class="app-brand">
+          <div class="app-logo">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+            </svg>
+          </div>
+          <span class="app-title">Operon</span>
+          <span class="app-badge">BLE + LAN</span>
+        </div>
+        <div class="win-controls">
+          <button class="win-btn" title="Свернуть в трей">—</button>
+          <button class="win-btn close" title="Закрыть">✕</button>
+        </div>
+      </div>
+
+      <div class="win-body">
+        <!-- Блок устройств -->
+        <div class="section-header">
+          <span>Доступные устройства</span>
+          <span class="scan-pill">
+            <span class="pulse-dot"></span>
+            BLE-поиск активен
+          </span>
+        </div>
+
+        <!-- Состояние: ничего не найдено -->
+        <div id="view-empty-devices" class="empty-search hidden">
+          <div class="radar-ring">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M6.5 6.5l11 11L12 23V1l5.5 5.5-11 11"/>
+            </svg>
+          </div>
+          <div style="font-size: 13px; font-weight: 600;">Ожидание Android-устройств рядом…</div>
+          <div style="font-size: 11.5px; color: var(--text-muted); max-width: 300px;">
+            Включите плитку <b>Operon</b> в шторке быстрых настроек телефона. Устройства должны быть в одной Wi-Fi сети.
+          </div>
+        </div>
+
+        <!-- Список найденных устройств -->
+        <div id="view-devices" class="device-list">
+          <div class="device-card selected" data-device="pixel" data-paired="true">
+            <div class="device-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="6" y="2" width="12" height="20" rx="2"/>
+                <line x1="12" y1="18" x2="12.01" y2="18"/>
+              </svg>
+            </div>
+            <div class="device-info">
+              <div class="device-name">
+                Pixel 9 Pro
+                <span class="tag tag-paired">Доверенное</span>
+              </div>
+              <div class="device-meta">
+                <span>192.168.1.42</span>
+                <span>•</span>
+                <span>Wi-Fi 6 + BLE</span>
+              </div>
+            </div>
+            <div class="radio-indicator"></div>
+          </div>
+
+          <div class="device-card" data-device="galaxy" data-paired="false">
+            <div class="device-icon" style="background: rgba(157, 93, 0, 0.1); color: #9d5d00;">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="6" y="2" width="12" height="20" rx="2"/>
+                <line x1="12" y1="18" x2="12.01" y2="18"/>
+              </svg>
+            </div>
+            <div class="device-info">
+              <div class="device-name">
+                Galaxy S24
+                <span class="tag tag-new">Нужен PIN</span>
+              </div>
+              <div class="device-meta">
+                <span>192.168.1.78</span>
+                <span>•</span>
+                <span>Wi-Fi + BLE</span>
+              </div>
+            </div>
+            <div class="radio-indicator"></div>
+          </div>
+        </div>
+
+        <!-- Dropzone (Ready / Dragover) -->
+        <div id="view-dropzone" class="dropzone">
+          <div class="drop-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <div class="drop-title" id="drop-title">Перетащите файлы или папки сюда</div>
+          <div class="drop-sub" id="drop-sub">
+            Отправка на <b>Pixel 9 Pro</b> по локальной сети (6 потоков TCP+TLS)
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-primary" id="btn-pick-files">Выбрать файлы</button>
+            <button class="btn" id="btn-demo-send">Тест-отправка</button>
+          </div>
+          <input type="file" id="hidden-file-input" multiple class="hidden" />
+        </div>
+
+        <!-- PIN спаривание -->
+        <div id="view-pairing" class="pin-card hidden">
+          <div style="font-size: 14px; font-weight: 600;">Первое подключение к Galaxy S24</div>
+          <div style="font-size: 12px; color: var(--text-muted); max-width: 310px;">
+            Введите 6-значный PIN из уведомления на телефоне. После этого передача пойдёт без подтверждений.
+          </div>
+          <div class="pin-inputs">
+            <input class="pin-digit" maxlength="1" value="4" />
+            <input class="pin-digit" maxlength="1" value="8" />
+            <input class="pin-digit" maxlength="1" value="2" />
+            <input class="pin-digit" maxlength="1" value="9" />
+            <input class="pin-digit" maxlength="1" value="1" />
+            <input class="pin-digit" maxlength="1" value="7" />
+          </div>
+          <div class="btn-row">
+            <button class="btn" id="btn-cancel-pin">Отмена</button>
+            <button class="btn btn-primary" id="btn-confirm-pin">Подтвердить и отправить</button>
+          </div>
+        </div>
+
+        <!-- Активная передача -->
+        <div id="view-transfer" class="transfer-card hidden">
+          <div class="transfer-top">
+            <div>
+              <div style="font-size: 13px; font-weight: 600;">Отправка на Pixel 9 Pro</div>
+              <div style="font-size: 11.5px; color: var(--text-muted);" id="transfer-sub">
+                3 файла (1.42 ГБ) • 6 потоков LAN
+              </div>
+            </div>
+            <div class="speed-highlight" id="transfer-speed">114.6 МБ/с</div>
+          </div>
+
+          <div class="progress-track">
+            <div class="progress-fill" id="transfer-bar" style="width: 64%;"></div>
+          </div>
+
+          <div style="display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-muted);">
+            <span id="transfer-bytes">930 МБ / 1.42 ГБ (64%)</span>
+            <span id="transfer-eta">Осталось ~4 сек</span>
+          </div>
+
+          <div class="file-queue" id="file-queue">
+            <div class="queue-item">
+              <span class="queue-name">vacation_4k_60fps.mp4</span>
+              <span class="queue-meta">1.10 ГБ • 64%</span>
+            </div>
+            <div class="queue-item">
+              <span class="queue-name">build_release_signed.apk</span>
+              <span class="queue-meta">84 МБ • Готово</span>
+            </div>
+            <div class="queue-item">
+              <span class="queue-name">Photos_RAW (42 файла)</span>
+              <span class="queue-meta">240 МБ • В очереди</span>
+            </div>
+          </div>
+
+          <div style="display: flex; justify-content: flex-end;">
+            <button class="btn" id="btn-cancel-transfer">Отменить</button>
+          </div>
+        </div>
+
+        <!-- Готово -->
+        <div id="view-done" class="pin-card hidden">
+          <div class="drop-icon" style="background: var(--success-soft); color: var(--success);">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <polyline points="20 6 9 17 4 12"/>
+            </svg>
+          </div>
+          <div style="font-size: 14px; font-weight: 600;">Передача завершена</div>
+          <div style="font-size: 12px; color: var(--text-muted);">
+            1.42 ГБ доставлено на <b>Pixel 9 Pro</b> за <b>12.4 сек</b> (ср. 117 МБ/с) → <code>Download/Operon</code>
+          </div>
+          <button class="btn btn-primary" id="btn-reset-done">Отправить ещё</button>
+        </div>
+      </div>
+
+      <div class="win-footer">
+        <span>LAN: Wi-Fi / 192.168.1.10</span>
+        <span>TLS 1.3 • XxHash64 OK</span>
+      </div>
+    </div>
+
+    <!-- Мини-превью Android шторки быстрых настроек -->
+    <div class="android-preview">
+      <div class="android-header">
+        <span>11:38 • Android Quick Settings</span>
+        <span>Wi-Fi 6 • BT</span>
+      </div>
+      <div class="qs-grid">
+        <div class="qs-tile">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/>
+          </svg>
+          <div>
+            <div class="qs-tile-title">Wi-Fi</div>
+            <div class="qs-tile-sub">Home_5G</div>
+          </div>
+        </div>
+        <div class="qs-tile active" id="android-tile-toggle" title="Нажмите для проверки вкл/выкл">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3">
+            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+          </svg>
+          <div>
+            <div class="qs-tile-title">Operon</div>
+            <div class="qs-tile-sub" id="android-tile-status">Приём: 09:42</div>
+          </div>
+        </div>
+      </div>
+      <div class="android-notif" id="android-notif">
+        <div class="android-notif-head">
+          <span>⚡ Operon готов к приёму</span>
+          <span>Выкл</span>
+        </div>
+        <div style="color: #cac4d0; line-height: 1.35;">
+          BLE-маячок активен • LAN :51842<br/>
+          Автоотключение через 9 мин бездействия
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const stateButtons = document.querySelectorAll('.state-btn');
+    const views = {
+      emptyDevices: document.getElementById('view-empty-devices'),
+      devices: document.getElementById('view-devices'),
+      dropzone: document.getElementById('view-dropzone'),
+      pairing: document.getElementById('view-pairing'),
+      transfer: document.getElementById('view-transfer'),
+      done: document.getElementById('view-done'),
+    };
+    const dropzone = views.dropzone;
+    const fileInput = document.getElementById('hidden-file-input');
+    const fileQueue = document.getElementById('file-queue');
+
+    let timer = null;
+
+    function setState(state) {
+      clearInterval(timer);
+      stateButtons.forEach(b => b.classList.toggle('active', b.dataset.state === state));
+
+      Object.values(views).forEach(v => v.classList.add('hidden'));
+      dropzone.classList.remove('dragover');
+
+      if (state === 'searching') {
+        views.emptyDevices.classList.remove('hidden');
+        views.dropzone.classList.remove('hidden');
+      } else if (state === 'ready') {
+        views.devices.classList.remove('hidden');
+        views.dropzone.classList.remove('hidden');
+      } else if (state === 'dragover') {
+        views.devices.classList.remove('hidden');
+        views.dropzone.classList.remove('hidden');
+        dropzone.classList.add('dragover');
+      } else if (state === 'pairing') {
+        views.devices.classList.remove('hidden');
+        views.pairing.classList.remove('hidden');
+      } else if (state === 'transfer') {
+        views.devices.classList.remove('hidden');
+        views.transfer.classList.remove('hidden');
+        animateTransfer();
+      } else if (state === 'done') {
+        views.devices.classList.remove('hidden');
+        views.done.classList.remove('hidden');
+      }
+    }
+
+    function animateTransfer() {
+      let pct = 18;
+      const bar = document.getElementById('transfer-bar');
+      const speedEl = document.getElementById('transfer-speed');
+      const bytesEl = document.getElementById('transfer-bytes');
+      const etaEl = document.getElementById('transfer-eta');
+      timer = setInterval(() => {
+        pct = Math.min(100, pct + Math.random() * 9);
+        const speed = (108 + Math.random() * 14).toFixed(1);
+        const sent = ((1.42 * pct) / 100).toFixed(2);
+        bar.style.width = pct.toFixed(0) + '%';
+        speedEl.textContent = speed + ' МБ/с';
+        bytesEl.textContent = `${sent} ГБ / 1.42 ГБ (${pct.toFixed(0)}%)`;
+        etaEl.textContent = pct >= 100 ? 'Проверка XxHash64...' : `Осталось ~${Math.max(1, Math.ceil((100 - pct) / 12))} сек`;
+        if (pct >= 100) {
+          clearInterval(timer);
+          setTimeout(() => setState('done'), 450);
+        }
+      }, 320);
+    }
+
+    function handleFiles(files) {
+      if (!files || !files.length) return;
+      fileQueue.innerHTML = '';
+      Array.from(files).slice(0, 5).forEach(f => {
+        const mb = (f.size / (1024 * 1024)).toFixed(1);
+        const div = document.createElement('div');
+        div.className = 'queue-item';
+        div.innerHTML = `<span class="queue-name">${f.name}</span><span class="queue-meta">${mb} МБ</span>`;
+        fileQueue.appendChild(div);
+      });
+      document.getElementById('transfer-sub').textContent = `${files.length} файл(ов) • 6 потоков LAN`;
+      setState('transfer');
+    }
+
+    stateButtons.forEach(btn => btn.addEventListener('click', () => setState(btn.dataset.state)));
+
+    document.querySelectorAll('.device-card').forEach(card => {
+      card.addEventListener('click', () => {
+        document.querySelectorAll('.device-card').forEach(c => c.classList.remove('selected'));
+        card.classList.add('selected');
+        const name = card.querySelector('.device-name').childNodes[0].textContent.trim();
+        document.getElementById('drop-sub').innerHTML = `Отправка на <b>${name}</b> по локальной сети (6 потоков TCP+TLS)`;
+      });
+    });
+
+    dropzone.addEventListener('dragover', e => {
+      e.preventDefault();
+      dropzone.classList.add('dragover');
+    });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', e => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      handleFiles(e.dataTransfer.files);
+    });
+
+    document.getElementById('btn-pick-files').addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => handleFiles(fileInput.files));
+    document.getElementById('btn-demo-send').addEventListener('click', () => setState('transfer'));
+    document.getElementById('btn-cancel-transfer').addEventListener('click', () => setState('ready'));
+    document.getElementById('btn-reset-done').addEventListener('click', () => setState('ready'));
+    document.getElementById('btn-cancel-pin').addEventListener('click', () => setState('ready'));
+    document.getElementById('btn-confirm-pin').addEventListener('click', () => setState('transfer'));
+
+    const tile = document.getElementById('android-tile-toggle');
+    tile.addEventListener('click', () => {
+      const active = tile.classList.toggle('active');
+      document.getElementById('android-tile-status').textContent = active ? 'Приём: 09:42' : 'Выключен';
+      document.getElementById('android-notif').classList.toggle('hidden', !active);
+      setState(active ? 'ready' : 'searching');
+    });
+  </script>
+</body>
+</html>
