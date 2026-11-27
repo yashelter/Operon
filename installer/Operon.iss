@@ -51,4 +51,4 @@ Name: "{userprograms}\Operon"; Filename: "{app}\Operon.exe"; IconFilename: "{app
 Name: "{autodesktop}\Operon"; Filename: "{app}\Operon.exe"; IconFilename: "{app}\Operon.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Operon.exe"; Description: "{cm:LaunchProgram,Operon}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Operon.exe"; Description: "{cm:LaunchProgram,Operon}"; Flags: nowait postinstall

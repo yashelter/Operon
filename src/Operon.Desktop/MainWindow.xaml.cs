@@ -1,5 +1,7 @@
 ﻿using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -7,6 +9,7 @@ using System.Windows.Media;
 using Microsoft.Win32;
 using Operon.Core.Security;
 using Operon.Core.Transfer;
+using Operon.Core.Updates;
 using Operon.Desktop.Discovery;
 
 namespace Operon.Desktop;
@@ -24,7 +27,9 @@ public partial class MainWindow : Window
     private DiscoveredDevice? _selectedDevice;
     private CancellationTokenSource? _transferCts;
     private TaskCompletionSource<string?>? _pinTcs;
+    private AvailableUpdate? _pendingUpdate;
     private bool _isTransferring;
+    private bool _isUpdating;
 
     public MainWindow()
     {
@@ -45,9 +50,82 @@ public partial class MainWindow : Window
         _discovery.DevicesUpdated += OnDevicesUpdated;
         _discovery.Start();
 
+        var asm = Assembly.GetExecutingAssembly();
+        var currentVer = GitHubReleaseUpdater.GetAssemblyVersion(asm);
         FooterLeftText.Text = _discovery.IsBleAvailable
             ? "BLE WATCHER + LAN PROBE ACTIVE"
             : "LAN PROBE ACTIVE (NO BLE RADIO)";
+        FooterRightText.Text = $"v{currentVer} • NET10 • TLS 1.3";
+
+        _ = CheckForUpdatesAsync(asm, currentVer);
+    }
+
+    private async Task CheckForUpdatesAsync(Assembly asm, Version currentVer)
+    {
+        try
+        {
+            await Task.Delay(1200).ConfigureAwait(false);
+            string repo = GitHubReleaseUpdater.GetConfiguredRepository(asm);
+            var update = await GitHubReleaseUpdater.CheckLatestAsync(
+                repo,
+                currentVer,
+                GitHubReleaseUpdater.SelectWindowsInstallerAsset).ConfigureAwait(false);
+
+            if (update is null)
+                return;
+
+            await Dispatcher.InvokeAsync(() =>
+            {
+                _pendingUpdate = update;
+                UpdateBannerText.Text = $"Доступно обновление {update.TagName} (текущая v{currentVer})";
+                UpdateBanner.Visibility = Visibility.Visible;
+            });
+        }
+        catch
+        {
+            // Ignore offline or rate-limited update check errors silently.
+        }
+    }
+
+    private async void InstallUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        if (_pendingUpdate is null || _isUpdating)
+            return;
+
+        _isUpdating = true;
+        InstallUpdateButton.IsEnabled = false;
+        InstallUpdateButton.Content = "Загрузка...";
+
+        try
+        {
+            string updateDir = Path.Combine(Path.GetTempPath(), "OperonUpdate");
+            string installerPath = Path.Combine(updateDir, _pendingUpdate.Asset.Name);
+
+            var progress = new Progress<int>(pct => InstallUpdateButton.Content = $"{pct}%");
+            await GitHubReleaseUpdater.DownloadAssetAsync(_pendingUpdate.Asset, installerPath, progress);
+
+            InstallUpdateButton.Content = "Установка...";
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = installerPath,
+                Arguments = "/SILENT /CLOSEAPPLICATIONS",
+                UseShellExecute = true
+            });
+
+            Application.Current.Shutdown();
+        }
+        catch (Exception ex)
+        {
+            _isUpdating = false;
+            InstallUpdateButton.IsEnabled = true;
+            InstallUpdateButton.Content = "Повторить";
+            UpdateBannerText.Text = $"Ошибка загрузки обновления: {ex.Message}";
+        }
+    }
+
+    private void DismissUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        UpdateBanner.Visibility = Visibility.Collapsed;
     }
 
     private void OnDevicesUpdated(IReadOnlyList<DiscoveredDevice> devices)

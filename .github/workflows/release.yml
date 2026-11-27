@@ -60,6 +60,7 @@ jobs:
             --self-contained true `
             -p:Version=${{ needs.resolve-version.outputs.numeric_version }} `
             -p:InformationalVersion=${{ needs.resolve-version.outputs.semver }} `
+            -p:GitHubRepository=${{ github.repository }} `
             -o publish/win-x64
 
       - name: Ensure Inno Setup is available
@@ -132,6 +133,7 @@ jobs:
             -p:AndroidPackageFormat=apk \
             -p:ApplicationDisplayVersion=${{ needs.resolve-version.outputs.semver }} \
             -p:ApplicationVersion=${{ github.run_number }} \
+            -p:GitHubRepository=${{ github.repository }} \
             -p:AndroidKeyStore=true \
             -p:AndroidSigningKeyStore="$RUNNER_TEMP/operon.keystore" \
             -p:AndroidSigningStorePass="$KEYSTORE_PASS" \
@@ -148,13 +150,23 @@ jobs:
             -p:AndroidPackageFormat=apk \
             -p:ApplicationDisplayVersion=${{ needs.resolve-version.outputs.semver }} \
             -p:ApplicationVersion=${{ github.run_number }} \
+            -p:GitHubRepository=${{ github.repository }} \
             -o publish/android
 
-      - name: Rename APK artifact
+      - name: Verify and rename Signed APK artifact
         shell: bash
         run: |
           mkdir -p artifacts
-          APK_PATH="$(find publish/android -name '*-Signed.apk' -o -name '*.apk' | head -n 1)"
+          APK_PATH="$(find publish/android -name '*-Signed.apk' | head -n 1)"
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: No *-Signed.apk was produced!"
+            ls -la publish/android
+            exit 1
+          fi
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK_PATH"
+          fi
           cp "$APK_PATH" "artifacts/Operon-${{ needs.resolve-version.outputs.tag }}-android.apk"
 
       - uses: actions/upload-artifact@v4
