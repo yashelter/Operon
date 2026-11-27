@@ -43,9 +43,9 @@ jobs:
     needs: resolve-version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
 
@@ -89,7 +89,7 @@ jobs:
             "/DOutputDir=..\artifacts" `
             installer\Operon.iss
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: windows-installer
           path: artifacts/OperonSetup-*.exe
@@ -98,16 +98,16 @@ jobs:
     needs: resolve-version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
 
       - name: Install .NET Android workload
         run: dotnet workload install android
 
-      - name: Decode optional Android keystore
+      - name: Prepare Android signing keystore
         id: keystore
         shell: bash
         env:
@@ -115,13 +115,19 @@ jobs:
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/operon.keystore"
-            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+            echo "has_secret=true" >> "$GITHUB_OUTPUT"
           else
-            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/operon-fallback.keystore" \
+              -alias operon \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass operon123 -keypass operon123 \
+              -dname "CN=Operon, O=Operon, C=US"
+            echo "has_secret=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish Operon.Android APK (Signed)
-        if: steps.keystore.outputs.has_keystore == 'true'
+      - name: Publish Operon.Android APK (Secret Keystore)
+        if: steps.keystore.outputs.has_secret == 'true'
         env:
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -141,8 +147,8 @@ jobs:
             -p:AndroidSigningKeyPass="$KEY_PASS" \
             -o publish/android
 
-      - name: Publish Operon.Android APK (Default debug-signed fallback)
-        if: steps.keystore.outputs.has_keystore != 'true'
+      - name: Publish Operon.Android APK (Generated Keystore Fallback)
+        if: steps.keystore.outputs.has_secret != 'true'
         run: |
           dotnet publish src/Operon.Android/Operon.Android.csproj \
             -c Release \
@@ -151,9 +157,14 @@ jobs:
             -p:ApplicationDisplayVersion=${{ needs.resolve-version.outputs.semver }} \
             -p:ApplicationVersion=${{ github.run_number }} \
             -p:GitHubRepository=${{ github.repository }} \
+            -p:AndroidKeyStore=true \
+            -p:AndroidSigningKeyStore="$RUNNER_TEMP/operon-fallback.keystore" \
+            -p:AndroidSigningStorePass="operon123" \
+            -p:AndroidSigningKeyAlias="operon" \
+            -p:AndroidSigningKeyPass="operon123" \
             -o publish/android
 
-      - name: Verify and rename Signed APK artifact
+      - name: Verify signature and rename APK artifact
         shell: bash
         run: |
           mkdir -p artifacts
@@ -163,13 +174,12 @@ jobs:
             ls -la publish/android
             exit 1
           fi
-          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --verbose "$APK_PATH"
-          fi
+          APKSIGNER="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify --verbose "$APK_PATH"
           cp "$APK_PATH" "artifacts/Operon-${{ needs.resolve-version.outputs.tag }}-android.apk"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: android-apk
           path: artifacts/Operon-*-android.apk
@@ -178,7 +188,7 @@ jobs:
     needs: [resolve-version, build-windows, build-android]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: downloaded
 
