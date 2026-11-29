@@ -113,6 +113,9 @@ public sealed class DeviceDiscoveryService : IDisposable
     private void UpsertBeacon(BleBeaconData beacon, string source)
     {
         var now = DateTimeOffset.UtcNow;
+        if (!_devices.ContainsKey(beacon.FingerprintHexPrefix))
+            Operon.Core.Diagnostics.OperonLog.Info(
+                $"[discovery] found '{beacon.DeviceName}' {beacon.IpAddress}:{beacon.Port} via {source} fp={beacon.FingerprintHexPrefix}");
         var entry = new DiscoveredDevice(
             beacon.FingerprintHexPrefix,
             beacon.DeviceName,

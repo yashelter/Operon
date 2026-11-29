@@ -9,6 +9,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32.SafeHandles;
+using Operon.Core.Diagnostics;
 using Operon.Core.Protocol;
 using Operon.Core.Security;
 
@@ -92,29 +93,29 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
     private async Task HandleIncomingStreamAsync(TcpClient tcpClient, CancellationToken ct)
     {
         using var _ = tcpClient;
+        string remote = tcpClient.Client.RemoteEndPoint?.ToString() ?? "?";
         await using var netStream = tcpClient.GetStream();
         await using var ssl = new SslStream(netStream, leaveInnerStreamOpen: false);
 
-        string? clientTlsFingerprint = null;
         try
         {
-            await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            OperonLog.Info($"[recv] incoming connection from {remote}");
+            using (var tlsCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                ServerCertificate = _identity.Certificate,
-                ClientCertificateRequired = true,
-                EnabledSslProtocols = SslProtocols.None,
-                RemoteCertificateValidationCallback = (_, cert, _, _) =>
+                tlsCts.CancelAfter(TimeSpan.FromSeconds(15));
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
-                    if (cert is not null)
-                        clientTlsFingerprint = DeviceIdentity.ComputeCertFingerprint(cert);
-                    return true;
-                }
-            }, ct).ConfigureAwait(false);
+                    ServerCertificate = _identity.Certificate,
+                    ClientCertificateRequired = false, // client is authenticated at the application layer (see ClientAuth)
+                    EnabledSslProtocols = SslProtocols.None
+                }, tlsCts.Token).ConfigureAwait(false);
+            }
+            OperonLog.Info($"[recv] TLS established with {remote} ({ssl.SslProtocol})");
 
             var (role, sessionToken, streamIndex) = await ProtocolFraming.ReadStreamHelloAsync(ssl, ct).ConfigureAwait(false);
             if (role == StreamRole.Control)
             {
-                await HandleControlSessionAsync(ssl, clientTlsFingerprint, ct).ConfigureAwait(false);
+                await HandleControlSessionAsync(ssl, ct).ConfigureAwait(false);
             }
             else if (role == StreamRole.Data)
             {
@@ -127,28 +128,40 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            TransferFailed?.Invoke(ex.ToString());
+            OperonLog.Error($"[recv] connection from {remote} failed", ex);
+            TransferFailed?.Invoke(OperonLog.Describe(ex));
         }
     }
 
-    private async Task HandleControlSessionAsync(SslStream ssl, string? clientTlsFingerprint, CancellationToken ct)
+    private async Task HandleControlSessionAsync(SslStream ssl, CancellationToken ct)
     {
         var (authType, authPayload) = await ProtocolFraming.ReadControlMessageAsync(ssl, ct).ConfigureAwait(false);
         if (authType != ControlMessageType.AuthRequest)
             throw new InvalidDataException($"Expected AuthRequest, got {authType}.");
 
         var authReq = ProtocolFraming.DeserializeControl<AuthRequestDto>(authPayload);
-        string effectiveFingerprint = clientTlsFingerprint ?? authReq.CertFingerprint;
-        if (!string.IsNullOrEmpty(clientTlsFingerprint) &&
-            !string.Equals(clientTlsFingerprint, authReq.CertFingerprint, StringComparison.OrdinalIgnoreCase))
+
+        byte[] clientCertDer;
+        try
         {
-            await ProtocolFraming.WriteControlMessageAsync(
-                ssl, ControlMessageType.AuthResult, new AuthResultDto(false, null, "TLS certificate mismatch."), ct).ConfigureAwait(false);
+            clientCertDer = Convert.FromBase64String(authReq.CertDerBase64);
+        }
+        catch (FormatException)
+        {
+            await RejectAsync(ssl, "Invalid client certificate.", ct).ConfigureAwait(false);
+            return;
+        }
+
+        string effectiveFingerprint = DeviceIdentity.ComputeFingerprintFromDer(clientCertDer);
+        if (!string.Equals(effectiveFingerprint, authReq.CertFingerprint, StringComparison.OrdinalIgnoreCase))
+        {
+            await RejectAsync(ssl, "Client fingerprint mismatch.", ct).ConfigureAwait(false);
             return;
         }
 
         bool isTrusted = _trustStore.IsTrusted(effectiveFingerprint);
         string serverNonceHex = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        OperonLog.Info($"[recv] AuthRequest from '{authReq.DeviceName}' fp={effectiveFingerprint[..12]} trusted={isTrusted}");
 
         await ProtocolFraming.WriteControlMessageAsync(
             ssl,
@@ -156,28 +169,67 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             new AuthChallengeDto(!isTrusted, _deviceName, _identity.Fingerprint, serverNonceHex),
             ct).ConfigureAwait(false);
 
+        // Proof of private-key possession: nobody can reuse a trusted fingerprint without the key.
+        var (proofType, proofPayload) = await ProtocolFraming.ReadControlMessageAsync(ssl, ct).ConfigureAwait(false);
+        if (proofType != ControlMessageType.ClientProof)
+        {
+            await RejectAsync(ssl, "Client proof required.", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var proofDto = ProtocolFraming.DeserializeControl<ClientProofDto>(proofPayload);
+        byte[] signed = ClientAuth.BuildSignedPayload(serverNonceHex, _identity.Fingerprint, effectiveFingerprint);
+        byte[] signature;
+        try
+        {
+            signature = Convert.FromBase64String(proofDto.SignatureBase64);
+        }
+        catch (FormatException)
+        {
+            await RejectAsync(ssl, "Invalid client proof.", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (!DeviceIdentity.VerifySignature(clientCertDer, signed, signature))
+        {
+            await RejectAsync(ssl, "Client proof verification failed.", ct).ConfigureAwait(false);
+            return;
+        }
+
         if (!isTrusted)
         {
             string pin = PairingProof.GeneratePin();
+            OperonLog.Info($"[recv] pairing PIN generated for '{authReq.DeviceName}'");
             PairingPinGenerated?.Invoke(authReq.DeviceName, pin);
 
-            var (pinType, pinPayload) = await ProtocolFraming.ReadControlMessageAsync(ssl, ct).ConfigureAwait(false);
-            if (pinType != ControlMessageType.PinVerifyRequest)
+            using var pinCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            pinCts.CancelAfter(TimeSpan.FromMinutes(2));
+
+            (ControlMessageType pinType, byte[] pinPayload) pinMsg;
+            try
             {
-                await ProtocolFraming.WriteControlMessageAsync(
-                    ssl, ControlMessageType.AuthResult, new AuthResultDto(false, null, "PIN verification required."), ct).ConfigureAwait(false);
+                pinMsg = await ProtocolFraming.ReadControlMessageAsync(ssl, pinCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException("PIN was not entered within 2 minutes.");
+            }
+
+            if (pinMsg.pinType != ControlMessageType.PinVerifyRequest)
+            {
+                await RejectAsync(ssl, "PIN verification required.", ct).ConfigureAwait(false);
                 return;
             }
 
-            var pinReq = ProtocolFraming.DeserializeControl<PinVerifyRequestDto>(pinPayload);
+            var pinReq = ProtocolFraming.DeserializeControl<PinVerifyRequestDto>(pinMsg.pinPayload);
             if (!PairingProof.VerifyProof(pin, effectiveFingerprint, _identity.Fingerprint, serverNonceHex, pinReq.PinProofHex))
             {
-                await ProtocolFraming.WriteControlMessageAsync(
-                    ssl, ControlMessageType.AuthResult, new AuthResultDto(false, null, "Invalid pairing PIN."), ct).ConfigureAwait(false);
+                await RejectAsync(ssl, "Invalid pairing PIN.", ct).ConfigureAwait(false);
                 return;
             }
 
             _trustStore.Trust(effectiveFingerprint, authReq.DeviceName);
+            OperonLog.Info($"[recv] '{authReq.DeviceName}' paired successfully");
         }
 
         byte[] tokenBytes = RandomNumberGenerator.GetBytes(16);
@@ -239,6 +291,13 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         {
             _sessions.TryRemove(tokenHex, out _);
         }
+    }
+
+    private static Task RejectAsync(SslStream ssl, string reason, CancellationToken ct)
+    {
+        OperonLog.Info($"[recv] rejecting client: {reason}");
+        return ProtocolFraming.WriteControlMessageAsync(
+            ssl, ControlMessageType.AuthResult, new AuthResultDto(false, null, reason), ct);
     }
 
     private async Task HandleDataStreamAsync(SslStream ssl, ActiveSession session, byte streamIndex, CancellationToken ct)

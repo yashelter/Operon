@@ -9,6 +9,7 @@ using Android.Net;
 using Android.Net.Wifi;
 using Android.OS;
 using Operon.Core.Discovery;
+using Operon.Core.Diagnostics;
 using Operon.Core.Security;
 using Operon.Core.Transfer;
 using Java.Util;
@@ -40,6 +41,9 @@ public sealed class OperonReceiveService : Service
     public static bool IsRunning { get; private set; }
     public static ushort ActivePort { get; private set; }
     public static string LastStatusText { get; private set; } = "Выключен";
+    public static string? LastError { get; private set; }
+    public static string? PendingPin { get; private set; }
+    public static string? PendingPinDevice { get; private set; }
     public static event Action? StateChanged;
 
     private DeviceIdentity? _identity;
@@ -82,7 +86,29 @@ public sealed class OperonReceiveService : Service
         }
 
         if (!IsRunning)
-            StartReceiverPipeline();
+        {
+            try
+            {
+                StartReceiverPipeline();
+            }
+            catch (Exception ex)
+            {
+                OperonLog.Error("receiver pipeline failed to start", ex);
+                LastError = OperonLog.Describe(ex);
+                LastStatusText = "Ошибка запуска";
+
+                // Satisfy the startForeground() contract before stopping, otherwise Android kills the app.
+                var failNotif = BuildStatusNotification("Не удалось запустить приём", LastError);
+                if (OperatingSystem.IsAndroidVersionAtLeast(29))
+                    StartForeground(NotificationStatusId, failNotif, ForegroundService.TypeConnectedDevice | ForegroundService.TypeDataSync);
+                else
+                    StartForeground(NotificationStatusId, failNotif);
+
+                StopSelfCompletely();
+                StateChanged?.Invoke();
+                return StartCommandResult.NotSticky;
+            }
+        }
 
         return StartCommandResult.Sticky;
     }
@@ -92,7 +118,11 @@ public sealed class OperonReceiveService : Service
         _serviceCts = new CancellationTokenSource();
 
         string appDir = FilesDir!.AbsolutePath;
-        string stageDir = Path.Combine(CacheDir!.AbsolutePath, "operon_stage");
+        OperonLog.Configure(System.IO.Path.Combine(appDir, "operon.log"));
+        LastError = null;
+        PendingPin = null;
+        PendingPinDevice = null;
+        string stageDir = System.IO.Path.Combine(CacheDir!.AbsolutePath, "operon_stage");
         Directory.CreateDirectory(stageDir);
 
         string deviceName = Build.Model ?? "Android";
@@ -135,16 +165,37 @@ public sealed class OperonReceiveService : Service
     private void OnPairingPinGenerated(string pcName, string pin)
     {
         ResetIdleTimer();
+        PendingPin = pin;
+        PendingPinDevice = pcName;
+        StateChanged?.Invoke();
+        OperonLog.Info($"[android] pairing PIN shown for '{pcName}'");
+
         var nm = (NotificationManager?)GetSystemService(NotificationService);
         if (nm is null) return;
 
+        var openIntent = new Intent(this, typeof(MainActivity)).AddFlags(ActivityFlags.NewTask | ActivityFlags.SingleTop);
+        var openPending = PendingIntent.GetActivity(this, 3, openIntent, PendingIntentFlags.UpdateCurrent | PendingIntentFlags.Immutable);
+
         var builder = new Notification.Builder(this, ChannelPinId)
             .SetSmallIcon(Resource.Drawable.ic_operon_tile)
-            .SetContentTitle($"Код спаривания: {pin}")
-            .SetContentText($"Введите этот PIN на ПК ({pcName})")
+            .SetContentTitle($"Спаривание: PIN {pin}")
+            .SetContentText($"Введите этот PIN на ПК «{pcName}»")
+            .SetStyle(new Notification.BigTextStyle().BigText($"Введите PIN {pin} в окне Operon на ПК «{pcName}», чтобы разрешить передачу файлов."))
+            .SetCategory(Notification.CategoryMessage)
+            .SetContentIntent(openPending)
             .SetAutoCancel(true);
 
         nm.Notify(NotificationPinId, builder.Build());
+    }
+
+    private void ClearPendingPin()
+    {
+        if (PendingPin is null)
+            return;
+        PendingPin = null;
+        PendingPinDevice = null;
+        (GetSystemService(NotificationService) as NotificationManager)?.Cancel(NotificationPinId);
+        StateChanged?.Invoke();
     }
 
     private void OnTransferProgressChanged(TransferProgressSnapshot snap)
@@ -154,6 +205,7 @@ public sealed class OperonReceiveService : Service
             _isReceiving = true;
             _idleTimer?.Change(Timeout.Infinite, Timeout.Infinite);
             AcquireActiveTransferLocks();
+            ClearPendingPin();
         }
 
         long nowMs = SystemClock.ElapsedRealtime();
@@ -198,6 +250,7 @@ public sealed class OperonReceiveService : Service
     private void OnTransferCompleted(TransferResult result)
     {
         _isReceiving = false;
+        ClearPendingPin();
         ReleaseActiveTransferLocks();
         ResetIdleTimer();
 
@@ -228,7 +281,25 @@ public sealed class OperonReceiveService : Service
         _isReceiving = false;
         ReleaseActiveTransferLocks();
         ResetIdleTimer();
+        ClearPendingPin();
+
+        LastError = error;
+        LastStatusText = "Ошибка приёма";
+        var nm = (NotificationManager?)GetSystemService(NotificationService);
+        if (nm is not null)
+        {
+            var failNotif = new Notification.Builder(this, ChannelStatusId)
+                .SetSmallIcon(Resource.Drawable.ic_operon_tile)
+                .SetContentTitle("Ошибка приёма / спаривания")
+                .SetContentText(error.Length > 120 ? error[..120] + "…" : error)
+                .SetStyle(new Notification.BigTextStyle().BigText(error))
+                .SetAutoCancel(true)
+                .Build();
+            nm.Notify(NotificationResultId, failNotif);
+        }
+
         UpdateStatusNotification("Ожидание отправки с ПК");
+        StateChanged?.Invoke();
     }
 
     private void StartBleAdvertising(NetIPAddress wifiIp, ushort port, string deviceName)

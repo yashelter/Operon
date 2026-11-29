@@ -33,6 +33,23 @@ public sealed class SecurityAndPathTests : IDisposable
         Assert.False(PairingProof.VerifyProof("000000", clientFp, serverFp, nonce, proof));
     }
 
+    [Fact]
+    public void ClientProof_VerifiesOwnSignatureAndRejectsForeignOrTamperedOnes()
+    {
+        using var alice = DeviceIdentity.LoadOrCreate(Path.Combine(_tempDir, "alice.pfx"), "Alice");
+        using var mallory = DeviceIdentity.LoadOrCreate(Path.Combine(_tempDir, "mallory.pfx"), "Mallory");
+
+        byte[] payload = ClientAuth.BuildSignedPayload("AABBCCDD", "SERVERFP", alice.Fingerprint);
+        byte[] sig = alice.Sign(payload);
+
+        Assert.True(DeviceIdentity.VerifySignature(alice.CertificateDer, payload, sig));
+        // Mallory cannot impersonate Alice even if she knows Alice's certificate/fingerprint.
+        Assert.False(DeviceIdentity.VerifySignature(alice.CertificateDer, payload, mallory.Sign(payload)));
+        // Replay against a different nonce must fail.
+        byte[] otherPayload = ClientAuth.BuildSignedPayload("11223344", "SERVERFP", alice.Fingerprint);
+        Assert.False(DeviceIdentity.VerifySignature(alice.CertificateDer, otherPayload, sig));
+    }
+
     [Theory]
     [InlineData("../escape.txt")]
     [InlineData("sub/../../escape.txt")]

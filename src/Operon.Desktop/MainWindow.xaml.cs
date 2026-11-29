@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.Win32;
+using Operon.Core.Diagnostics;
 using Operon.Core.Security;
 using Operon.Core.Transfer;
 using Operon.Core.Updates;
@@ -39,6 +40,7 @@ public partial class MainWindow : Window
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Operon");
 
+        OperonLog.Configure(Path.Combine(dataDir, "logs", "operon.log"));
         _identity = DeviceIdentity.LoadOrCreate(Path.Combine(dataDir, "desktop.pfx"), Environment.MachineName);
         _trustStore = new FileTrustStore(Path.Combine(dataDir, "trusted_peers.json"));
         _sender = new HighSpeedSender(_identity, _trustStore, Environment.MachineName);
@@ -260,6 +262,11 @@ public partial class MainWindow : Window
         OverallProgressBar.Value = 0;
 
         var progress = new Progress<TransferProgressSnapshot>(UpdateTelemetryUi);
+        var status = new Progress<string>(text =>
+        {
+            OverallTitleText.Text = text;
+            NetChipText.Text = text.Length > 28 ? text[..28] + "…" : text;
+        });
 
         try
         {
@@ -271,7 +278,8 @@ public partial class MainWindow : Window
                 progress: progress,
                 streamCount: HighSpeedSender.DefaultStreamCount,
                 chunkSize: HighSpeedSender.DefaultChunkSize,
-                cancellationToken: _transferCts.Token);
+                cancellationToken: _transferCts.Token,
+                status: status);
 
             DoneTitleText.Text = $"Доставлено за {result.Elapsed.TotalSeconds:F1} сек";
             DoneTitleText.Foreground = (Brush)FindResource("EmeraldBrush");
@@ -288,9 +296,11 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            OperonLog.Error("transfer failed", ex);
             DoneTitleText.Text = "Ошибка передачи";
             DoneTitleText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F43F5E"));
-            DoneSubText.Text = ex.Message;
+            DoneSubText.Text = $"{OperonLog.Describe(ex)}\n\nЛог: {OperonLog.CurrentPath}";
+            NetChipText.Text = "ERROR";
             ShowOnlyView(ViewDone);
         }
         finally

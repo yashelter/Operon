@@ -25,6 +25,8 @@ public sealed class MainActivity : Activity
     private Button? _updateButton;
     private TextView? _updateStatusText;
     private TextView? _trustedText;
+    private TextView? _pinText;
+    private TextView? _errorText;
 
     private AvailableUpdate? _pendingUpdate;
     private bool _isUpdating;
@@ -65,6 +67,27 @@ public sealed class MainActivity : Activity
         _statusText.SetTextColor(Color.ParseColor("#F1F5F9"));
         _statusText.SetPadding(0, 0, 0, 20);
         root.AddView(_statusText);
+
+        _pinText = new TextView(this)
+        {
+            TextSize = 22f,
+            Visibility = ViewStates.Gone,
+            Gravity = GravityFlags.Center
+        };
+        _pinText.SetTextColor(Color.ParseColor("#38BDF8"));
+        _pinText.SetTypeface(null, TypefaceStyle.Bold);
+        _pinText.SetBackgroundColor(Color.ParseColor("#0A0D14"));
+        _pinText.SetPadding(24, 28, 24, 28);
+        root.AddView(_pinText);
+
+        _errorText = new TextView(this)
+        {
+            TextSize = 12f,
+            Visibility = ViewStates.Gone
+        };
+        _errorText.SetTextColor(Color.ParseColor("#F43F5E"));
+        _errorText.SetPadding(0, 12, 0, 12);
+        root.AddView(_errorText);
 
         _toggleButton = new Button(this)
         {
@@ -141,6 +164,21 @@ public sealed class MainActivity : Activity
             ? $"Статус: ВКЛ ({OperonReceiveService.LastStatusText})"
             : "Статус: ВЫКЛ (0% расхода батареи)";
         _toggleButton.Text = running ? "Выключить приёмник" : "Включить приёмник";
+
+        string? pin = OperonReceiveService.PendingPin;
+        if (_pinText is not null)
+        {
+            _pinText.Visibility = pin is null ? ViewStates.Gone : ViewStates.Visible;
+            if (pin is not null)
+                _pinText.Text = $"PIN для спаривания\n{pin[..3]} {pin[3..]}\nПК: {OperonReceiveService.PendingPinDevice}";
+        }
+
+        string? error = OperonReceiveService.LastError;
+        if (_errorText is not null)
+        {
+            _errorText.Visibility = string.IsNullOrEmpty(error) ? ViewStates.Gone : ViewStates.Visible;
+            _errorText.Text = string.IsNullOrEmpty(error) ? string.Empty : $"Последняя ошибка: {error}";
+        }
 
         var trustStore = new FileTrustStore(System.IO.Path.Combine(FilesDir!.AbsolutePath, "trusted_peers.json"));
         var peers = trustStore.GetAll();

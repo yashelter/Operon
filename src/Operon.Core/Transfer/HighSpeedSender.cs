@@ -9,6 +9,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
+using Operon.Core.Diagnostics;
 using Operon.Core.Protocol;
 using Operon.Core.Security;
 
@@ -19,6 +20,25 @@ public sealed class HighSpeedSender
     public const int DefaultChunkSize = 4 * 1024 * 1024; // 4 MB
     public const int DefaultStreamCount = 6;
     private const int IoBufferSize = 512 * 1024; // 512 KB zero-alloc pooled buffer
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
+
+    private static async Task ConnectWithTimeoutAsync(
+        Socket socket, IPAddress ip, ushort port, TimeSpan timeout, CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        try
+        {
+            await socket.ConnectAsync(ip, port, cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Не удалось подключиться к {ip}:{port} за {timeout.TotalSeconds:F0} с. " +
+                "Проверьте, что плитка Operon включена и что роутер не изолирует Wi-Fi клиентов (AP/Client isolation).");
+        }
+    }
 
     private readonly DeviceIdentity _identity;
     private readonly ITrustStore _trustStore;
@@ -39,7 +59,8 @@ public sealed class HighSpeedSender
         IProgress<TransferProgressSnapshot>? progress = null,
         int streamCount = DefaultStreamCount,
         int chunkSize = DefaultChunkSize,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IProgress<string>? status = null)
     {
         if (files.Count == 0)
             throw new ArgumentException("At least one file is required.", nameof(files));
@@ -53,26 +74,44 @@ public sealed class HighSpeedSender
 
         var stopwatch = Stopwatch.StartNew();
 
+        void Stage(string message)
+        {
+            OperonLog.Info($"[send] {message}");
+            status?.Report(message);
+        }
+
         // 1. Open Control stream over TCP + TLS
+        Stage($"Подключение к {targetIp}:{targetPort}…");
         var controlTcp = CreateTunedSocket();
-        await controlTcp.ConnectAsync(targetIp, targetPort, cancellationToken).ConfigureAwait(false);
+        await ConnectWithTimeoutAsync(controlTcp, targetIp, targetPort, ConnectTimeout, cancellationToken).ConfigureAwait(false);
 
         await using var controlNetStream = new NetworkStream(controlTcp, ownsSocket: true);
         await using var controlSsl = new SslStream(controlNetStream, leaveInnerStreamOpen: false);
 
+        Stage("TLS-рукопожатие…");
         string? peerCertFingerprint = null;
-        await controlSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        using (var tlsCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
-            TargetHost = "operon-peer",
-            EnabledSslProtocols = SslProtocols.None,
-            ClientCertificates = new X509CertificateCollection { _identity.Certificate },
-            RemoteCertificateValidationCallback = (_, cert, _, _) =>
+            tlsCts.CancelAfter(HandshakeTimeout);
+            try
             {
-                if (cert is null) return false;
-                peerCertFingerprint = DeviceIdentity.ComputeCertFingerprint(cert);
-                return true;
+                await controlSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                {
+                    TargetHost = "operon-peer",
+                    EnabledSslProtocols = SslProtocols.None,
+                    RemoteCertificateValidationCallback = (_, cert, _, _) =>
+                    {
+                        if (cert is null) return false;
+                        peerCertFingerprint = DeviceIdentity.ComputeCertFingerprint(cert);
+                        return true;
+                    }
+                }, tlsCts.Token).ConfigureAwait(false);
             }
-        }, cancellationToken).ConfigureAwait(false);
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException("Телефон не ответил на TLS-рукопожатие (проверьте, что плитка Operon включена).");
+            }
+        }
 
         if (string.IsNullOrEmpty(peerCertFingerprint))
             throw new AuthenticationException("Peer did not present a TLS certificate.");
@@ -80,10 +119,11 @@ public sealed class HighSpeedSender
         await ProtocolFraming.WriteStreamHelloAsync(controlSsl, StreamRole.Control, new byte[16], 0, cancellationToken).ConfigureAwait(false);
 
         // 2. Authenticate (automatic if already trusted, or 6-digit PIN challenge)
+        Stage("Аутентификация…");
         await ProtocolFraming.WriteControlMessageAsync(
             controlSsl,
             ControlMessageType.AuthRequest,
-            new AuthRequestDto(_localDeviceName, _identity.Fingerprint),
+            new AuthRequestDto(_localDeviceName, _identity.Fingerprint, Convert.ToBase64String(_identity.CertificateDer)),
             cancellationToken).ConfigureAwait(false);
 
         var (challengeType, challengePayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
@@ -94,12 +134,23 @@ public sealed class HighSpeedSender
         if (!string.Equals(challenge.ServerFingerprint, peerCertFingerprint, StringComparison.OrdinalIgnoreCase))
             throw new AuthenticationException("Server fingerprint mismatch.");
 
+        // Prove possession of our private key (replaces TLS client certificates).
+        byte[] signature = _identity.Sign(ClientAuth.BuildSignedPayload(
+            challenge.ServerNonceHex, challenge.ServerFingerprint, _identity.Fingerprint));
+        await ProtocolFraming.WriteControlMessageAsync(
+            controlSsl,
+            ControlMessageType.ClientProof,
+            new ClientProofDto(Convert.ToBase64String(signature)),
+            cancellationToken).ConfigureAwait(false);
+
         if (challenge.PairingRequired)
         {
+            Stage($"Ожидание PIN с телефона «{challenge.ServerDeviceName}»…");
             string? pin = await requestPinAsync(challenge.ServerDeviceName, cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(pin))
                 throw new OperationCanceledException("Pairing cancelled by user.");
 
+            Stage("Проверка PIN…");
             string proof = PairingProof.ComputeProof(pin, _identity.Fingerprint, peerCertFingerprint, challenge.ServerNonceHex);
             await ProtocolFraming.WriteControlMessageAsync(
                 controlSsl,
@@ -249,7 +300,7 @@ public sealed class HighSpeedSender
         CancellationToken ct)
     {
         var socket = CreateTunedSocket();
-        await socket.ConnectAsync(targetIp, targetPort, ct).ConfigureAwait(false);
+        await ConnectWithTimeoutAsync(socket, targetIp, targetPort, ConnectTimeout, ct).ConfigureAwait(false);
         await using var netStream = new NetworkStream(socket, ownsSocket: true);
         await using var ssl = new SslStream(netStream, leaveInnerStreamOpen: false);
 
@@ -257,7 +308,6 @@ public sealed class HighSpeedSender
         {
             TargetHost = "operon-peer",
             EnabledSslProtocols = SslProtocols.None,
-            ClientCertificates = new X509CertificateCollection { _identity.Certificate },
             RemoteCertificateValidationCallback = (_, cert, _, _) =>
                 cert is not null && string.Equals(DeviceIdentity.ComputeCertFingerprint(cert), expectedServerFingerprint, StringComparison.OrdinalIgnoreCase)
         }, ct).ConfigureAwait(false);

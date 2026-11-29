@@ -89,16 +89,24 @@ public sealed class FileTrustStore : ITrustStore
     }
 }
 
+/// <summary>
+/// Device identity = self-signed RSA-2048 X.509 certificate.
+/// RSA is used (instead of ECDSA) because it is the most widely supported key type for
+/// SslStream server mode on Android. The same key also signs the application-layer
+/// authentication proof, so no TLS client certificate (mTLS) is required.
+/// </summary>
 public sealed class DeviceIdentity : IDisposable
 {
     public X509Certificate2 Certificate { get; }
     public string Fingerprint { get; }
     public byte[] FingerprintBytes { get; }
+    public byte[] CertificateDer { get; }
 
     private DeviceIdentity(X509Certificate2 certificate)
     {
         Certificate = certificate;
-        FingerprintBytes = certificate.GetCertHash(HashAlgorithmName.SHA256);
+        CertificateDer = certificate.RawData;
+        FingerprintBytes = SHA256.HashData(CertificateDer);
         Fingerprint = Convert.ToHexString(FingerprintBytes);
     }
 
@@ -114,25 +122,31 @@ public sealed class DeviceIdentity : IDisposable
                     pfxPath,
                     password: null,
                     X509KeyStorageFlags.Exportable);
-                if (loaded.NotAfter > DateTime.UtcNow.AddDays(30))
+
+                bool usable = loaded.NotAfter > DateTime.UtcNow.AddDays(30)
+                              && loaded.HasPrivateKey
+                              && loaded.GetRSAPrivateKey() is not null;
+                if (usable)
                     return new DeviceIdentity(loaded);
                 loaded.Dispose();
             }
             catch
             {
-                // Regenerate corrupted or incompatible cert.
+                // Regenerate corrupted or incompatible (e.g. legacy ECDSA) identity.
             }
         }
 
-        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var req = new CertificateRequest($"CN={commonName}", ecdsa, HashAlgorithmName.SHA256);
+        using var rsa = RSA.Create(2048);
+        var req = new CertificateRequest($"CN={commonName}", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
-        req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyAgreement, false));
+        req.CertificateExtensions.Add(new X509KeyUsageExtension(
+            X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, false));
+        req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            [new Oid("1.3.6.1.5.5.7.3.1"), new Oid("1.3.6.1.5.5.7.3.2")], false)); // serverAuth + clientAuth
 
         var now = DateTimeOffset.UtcNow;
-        var cert = req.CreateSelfSigned(now.AddMinutes(-5), now.AddYears(10));
-        var pfxBytes = cert.Export(X509ContentType.Pkcs12);
-        cert.Dispose();
+        using var cert = req.CreateSelfSigned(now.AddMinutes(-5), now.AddYears(10));
+        byte[] pfxBytes = cert.Export(X509ContentType.Pkcs12);
 
         var dir = Path.GetDirectoryName(pfxPath);
         if (!string.IsNullOrEmpty(dir))
@@ -144,13 +158,50 @@ public sealed class DeviceIdentity : IDisposable
     }
 
     public static string ComputeCertFingerprint(X509Certificate cert) =>
-        Convert.ToHexString(cert.GetCertHash(HashAlgorithmName.SHA256));
+        Convert.ToHexString(SHA256.HashData(cert.GetRawCertData()));
+
+    public static string ComputeFingerprintFromDer(ReadOnlySpan<byte> der) =>
+        Convert.ToHexString(SHA256.HashData(der));
+
+    /// <summary>Proves possession of this identity's private key (RSA PKCS#1 v1.5 / SHA-256).</summary>
+    public byte[] Sign(ReadOnlySpan<byte> data)
+    {
+        using var rsa = Certificate.GetRSAPrivateKey()
+                        ?? throw new InvalidOperationException("Identity has no RSA private key.");
+        return rsa.SignData(data.ToArray(), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+    }
+
+    public static bool VerifySignature(ReadOnlySpan<byte> certificateDer, ReadOnlySpan<byte> data, ReadOnlySpan<byte> signature)
+    {
+        try
+        {
+            using var cert = X509CertificateLoader.LoadCertificate(certificateDer);
+            using var rsa = cert.GetRSAPublicKey();
+            return rsa is not null &&
+                   rsa.VerifyData(data.ToArray(), signature.ToArray(), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public void Dispose() => Certificate.Dispose();
 }
 
 /// <summary>
-/// Binds the 6-digit pairing PIN to both TLS certificate fingerprints and the server's random nonce
+/// Application-layer client authentication: the client signs the server's random nonce together with
+/// both fingerprints. This replaces TLS client certificates, which are unreliable in Android server mode.
+/// </summary>
+public static class ClientAuth
+{
+    public static byte[] BuildSignedPayload(string serverNonceHex, string serverFingerprint, string clientFingerprint) =>
+        Encoding.UTF8.GetBytes(
+            $"operon-auth-v1|{serverNonceHex}|{serverFingerprint.ToUpperInvariant()}|{clientFingerprint.ToUpperInvariant()}");
+}
+
+/// <summary>
+/// Binds the 6-digit pairing PIN to both certificate fingerprints and the server's random nonce
 /// via HMAC-SHA256 so the PIN is never transmitted over the wire.
 /// </summary>
 public static class PairingProof
