@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Operon.Core.Diagnostics;
 
 namespace Operon.Core.Updates;
 
@@ -27,6 +28,7 @@ public static class GitHubReleaseUpdater
         };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("Operon", "1.0"));
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        client.DefaultRequestHeaders.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
         return client;
     }
 
@@ -116,44 +118,135 @@ public static class GitHubReleaseUpdater
         if (string.IsNullOrWhiteSpace(repository))
             return null;
 
-        string url = $"https://api.github.com/repos/{repository.Trim('/')}/releases/latest";
-        using var apiCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        apiCts.CancelAfter(TimeSpan.FromSeconds(15));
-        using var resp = await Http.GetAsync(url, apiCts.Token).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode)
-            return null;
-
-        await using var stream = await resp.Content.ReadAsStreamAsync(apiCts.Token).ConfigureAwait(false);
-        var dto = await JsonSerializer.DeserializeAsync<GitHubReleaseDto>(stream, cancellationToken: apiCts.Token).ConfigureAwait(false);
-        if (dto is null || dto.Draft || dto.Prerelease)
-            return null;
-
-        if (!TryParseVersion(dto.TagName, out var latestVersion))
-            return null;
-
+        string cleanRepo = repository.Trim('/');
         var normalizedCurrent = new Version(
             Math.Max(0, currentVersion.Major),
             Math.Max(0, currentVersion.Minor),
             Math.Max(0, currentVersion.Build));
 
-        if (latestVersion <= normalizedCurrent)
+        // 1. Query recent releases via GitHub REST API (scans up to 10 so an in-progress release without
+        //    assets yet never hides an already-built newer release).
+        string url = $"https://api.github.com/repos/{cleanRepo}/releases?per_page=10";
+        using var apiCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        apiCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+        try
+        {
+            using var resp = await Http.GetAsync(url, apiCts.Token).ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+            {
+                await using var stream = await resp.Content.ReadAsStreamAsync(apiCts.Token).ConfigureAwait(false);
+                var releases = await JsonSerializer.DeserializeAsync<List<GitHubReleaseDto>>(stream, cancellationToken: apiCts.Token).ConfigureAwait(false);
+                if (releases is not null)
+                    return PickBestUpdate(cleanRepo, normalizedCurrent, releases, assetSelector);
+            }
+            else
+            {
+                OperonLog.Info($"[update] GitHub API returned {(int)resp.StatusCode} ({resp.ReasonPhrase}), trying web redirect fallback");
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            OperonLog.Error("[update] GitHub API failed, trying web redirect fallback", ex);
+        }
+
+        // 2. Fallback: follow https://github.com/{repo}/releases/latest redirect (no 60 req/hr API rate limit!).
+        return await CheckViaWebRedirectFallbackAsync(cleanRepo, normalizedCurrent, assetSelector, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static AvailableUpdate? PickBestUpdate(
+        string repository,
+        Version normalizedCurrent,
+        IEnumerable<GitHubReleaseDto> releases,
+        Func<IEnumerable<ReleaseAssetInfo>, ReleaseAssetInfo?> assetSelector)
+    {
+        AvailableUpdate? best = null;
+
+        foreach (var dto in releases)
+        {
+            if (dto.Draft || dto.Prerelease)
+                continue;
+
+            if (!TryParseVersion(dto.TagName, out var candidateVer))
+                continue;
+
+            if (candidateVer <= normalizedCurrent)
+                continue;
+
+            var assets = (dto.Assets ?? [])
+                .Where(a => !string.IsNullOrEmpty(a.Name) && !string.IsNullOrEmpty(a.BrowserDownloadUrl))
+                .Select(a => new ReleaseAssetInfo(a.Name!, a.BrowserDownloadUrl!, a.Size))
+                .ToList();
+
+            var selected = assetSelector(assets);
+            if (selected is null)
+            {
+                OperonLog.Info($"[update] skipping {dto.TagName}: matching asset not uploaded yet (assets={assets.Count})");
+                continue;
+            }
+
+            if (best is null || candidateVer > best.ParsedVersion)
+            {
+                best = new AvailableUpdate(
+                    dto.TagName ?? candidateVer.ToString(),
+                    candidateVer,
+                    dto.HtmlUrl ?? $"https://github.com/{repository}/releases/tag/{dto.TagName}",
+                    dto.Body ?? string.Empty,
+                    selected);
+            }
+        }
+
+        return best;
+    }
+
+    private static async Task<AvailableUpdate?> CheckViaWebRedirectFallbackAsync(
+        string repository,
+        Version normalizedCurrent,
+        Func<IEnumerable<ReleaseAssetInfo>, ReleaseAssetInfo?> assetSelector,
+        CancellationToken cancellationToken)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(15));
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"https://github.com/{repository}/releases/latest");
+        req.Headers.Accept.Clear();
+        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/html"));
+
+        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+        string? finalUri = resp.RequestMessage?.RequestUri?.AbsolutePath;
+        if (string.IsNullOrEmpty(finalUri))
             return null;
 
-        var assets = (dto.Assets ?? [])
-            .Where(a => !string.IsNullOrEmpty(a.Name) && !string.IsNullOrEmpty(a.BrowserDownloadUrl))
-            .Select(a => new ReleaseAssetInfo(a.Name!, a.BrowserDownloadUrl!, a.Size))
-            .ToList();
-
-        var selected = assetSelector(assets);
-        if (selected is null)
+        const string marker = "/releases/tag/";
+        int idx = finalUri.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
             return null;
 
-        return new AvailableUpdate(
-            dto.TagName ?? latestVersion.ToString(),
-            latestVersion,
-            dto.HtmlUrl ?? $"https://github.com/{repository}/releases/latest",
-            dto.Body ?? string.Empty,
-            selected);
+        string tag = Uri.UnescapeDataString(finalUri[(idx + marker.Length)..].Trim('/'));
+        if (!TryParseVersion(tag, out var latestVer) || latestVer <= normalizedCurrent)
+            return null;
+
+        var candidates = new[]
+        {
+            new ReleaseAssetInfo($"OperonSetup-{tag}-win-x64.exe", $"https://github.com/{repository}/releases/download/{tag}/OperonSetup-{tag}-win-x64.exe", 0),
+            new ReleaseAssetInfo($"Operon-{tag}-android.apk", $"https://github.com/{repository}/releases/download/{tag}/Operon-{tag}-android.apk", 0)
+        };
+
+        var expected = assetSelector(candidates);
+        if (expected is null)
+            return null;
+
+        using var headReq = new HttpRequestMessage(HttpMethod.Head, expected.DownloadUrl);
+        using var headResp = await Http.SendAsync(headReq, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
+        if (!headResp.IsSuccessStatusCode)
+        {
+            OperonLog.Info($"[update] fallback HEAD {expected.Name} returned {(int)headResp.StatusCode} (CI may still be building)");
+            return null;
+        }
+
+        long size = headResp.Content.Headers.ContentLength ?? 0;
+        var verifiedAsset = expected with { Size = size };
+        return new AvailableUpdate(tag, latestVer, $"https://github.com/{repository}/releases/tag/{tag}", string.Empty, verifiedAsset);
     }
 
     public static async Task DownloadAssetAsync(
@@ -199,7 +292,7 @@ public static class GitHubReleaseUpdater
         File.Move(tempPath, destinationFilePath, overwrite: true);
     }
 
-    private sealed class GitHubReleaseDto
+    internal sealed class GitHubReleaseDto
     {
         [JsonPropertyName("tag_name")]
         public string? TagName { get; set; }
@@ -220,7 +313,7 @@ public static class GitHubReleaseUpdater
         public List<GitHubAssetDto>? Assets { get; set; }
     }
 
-    private sealed class GitHubAssetDto
+    internal sealed class GitHubAssetDto
     {
         [JsonPropertyName("name")]
         public string? Name { get; set; }

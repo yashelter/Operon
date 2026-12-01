@@ -32,4 +32,39 @@ public sealed class UpdateCheckerTests
         Assert.NotNull(droid);
         Assert.Equal("Operon-v1.2.0-android.apk", droid.Name);
     }
+
+    [Fact]
+    public void PickBestUpdate_SkipsNewestReleaseWithoutAssets_ReturnsPreviousReadyRelease()
+    {
+        var releases = new[]
+        {
+            new GitHubReleaseUpdater.GitHubReleaseDto
+            {
+                TagName = "V1.1.3",
+                Assets = [] // CI still building
+            },
+            new GitHubReleaseUpdater.GitHubReleaseDto
+            {
+                TagName = "V1.1.2",
+                Assets =
+                [
+                    new GitHubReleaseUpdater.GitHubAssetDto
+                    {
+                        Name = "OperonSetup-V1.1.2-win-x64.exe",
+                        BrowserDownloadUrl = "https://example.com/V1.1.2.exe",
+                        Size = 50_000_000
+                    }
+                ]
+            }
+        };
+
+        var picked = GitHubReleaseUpdater.PickBestUpdate(
+            "yashelter/Operon",
+            new Version(1, 1, 1),
+            releases,
+            GitHubReleaseUpdater.SelectWindowsInstallerAsset);
+
+        Assert.NotNull(picked);
+        Assert.Equal("V1.1.2", picked.TagName);
+    }
 }
