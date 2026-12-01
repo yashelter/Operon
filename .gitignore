@@ -7,3 +7,5 @@ artifacts/
 *.suo
 *.apk
 *.aab
+*.keystore
+*.jks
