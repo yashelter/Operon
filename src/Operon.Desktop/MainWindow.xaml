@@ -174,8 +174,21 @@
                                    FontSize="12"
                                    Foreground="{StaticResource TextDimBrush}"
                                    HorizontalAlignment="Center"
-                                   Margin="0,6,0,16" />
+                                   Margin="0,6,0,10" />
+                        <Border x:Name="PairStatusBadge"
+                                Background="#1B2332"
+                                CornerRadius="999"
+                                Padding="10,4"
+                                HorizontalAlignment="Center"
+                                Margin="0,0,0,14">
+                            <TextBlock x:Name="PairStatusText"
+                                       Text="Не спарено"
+                                       FontSize="11"
+                                       FontWeight="SemiBold"
+                                       Foreground="{StaticResource AmberBrush}" />
+                        </Border>
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                            <Button x:Name="PairButton" Content="Спарить (PIN)" Style="{StaticResource ActionButton}" Click="PairDevice_Click" Margin="0,0,8,0" />
                             <Button Content="Выбрать файлы" Style="{StaticResource AccentButton}" Click="PickFiles_Click" Margin="0,0,8,0" />
                             <Button Content="Выбрать папку" Style="{StaticResource ActionButton}" Click="PickFolder_Click" />
                         </StackPanel>
@@ -210,10 +223,11 @@
                                  Foreground="{StaticResource CyanBrush}"
                                  BorderBrush="{StaticResource CyanBrush}"
                                  BorderThickness="1.5"
+                                 KeyDown="PinInputBox_KeyDown"
                                  Margin="0,0,0,14" />
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
                             <Button Content="Отмена" Style="{StaticResource ActionButton}" Click="CancelPin_Click" Margin="0,0,8,0" />
-                            <Button Content="Доверять и отправить" Style="{StaticResource AccentButton}" Click="ConfirmPin_Click" />
+                            <Button x:Name="ConfirmPinButton" Content="Подтвердить PIN" Style="{StaticResource AccentButton}" Click="ConfirmPin_Click" />
                         </StackPanel>
                     </StackPanel>
                 </Border>

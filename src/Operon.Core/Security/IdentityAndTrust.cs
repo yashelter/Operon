@@ -10,6 +10,7 @@ public sealed record TrustedPeer(string Fingerprint, string DeviceName, DateTime
 public interface ITrustStore
 {
     bool IsTrusted(string fingerprint);
+    bool HasTrustedPrefix(string fingerprintPrefixHex);
     void Trust(string fingerprint, string deviceName);
     void Revoke(string fingerprint);
     IReadOnlyList<TrustedPeer> GetAll();
@@ -32,6 +33,17 @@ public sealed class FileTrustStore : ITrustStore
         lock (_gate)
         {
             return _peers.ContainsKey(fingerprint);
+        }
+    }
+
+    public bool HasTrustedPrefix(string fingerprintPrefixHex)
+    {
+        if (string.IsNullOrWhiteSpace(fingerprintPrefixHex))
+            return false;
+
+        lock (_gate)
+        {
+            return _peers.Keys.Any(fp => fp.StartsWith(fingerprintPrefixHex, StringComparison.OrdinalIgnoreCase));
         }
     }
 

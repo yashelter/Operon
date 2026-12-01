@@ -33,6 +33,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
     public ushort ListeningPort { get; private set; }
 
     public event Action<string, string>? PairingPinGenerated;
+    public event Action<string>? PeerPaired;
     public event Action<TransferProgressSnapshot>? TransferProgressChanged;
     public event Action<ReceivedFileInfo>? FileReceived;
     public event Action<TransferResult>? TransferCompleted;
@@ -230,6 +231,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
 
             _trustStore.Trust(effectiveFingerprint, authReq.DeviceName);
             OperonLog.Info($"[recv] '{authReq.DeviceName}' paired successfully");
+            PeerPaired?.Invoke(authReq.DeviceName);
         }
 
         byte[] tokenBytes = RandomNumberGenerator.GetBytes(16);
@@ -241,8 +243,13 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             new AuthResultDto(true, tokenHex, null),
             ct).ConfigureAwait(false);
 
-        // Wait for Manifest
+        // Wait for either PairComplete (explicit pair-only flow) or TransferManifest.
         var (manType, manPayload) = await ProtocolFraming.ReadControlMessageAsync(ssl, ct).ConfigureAwait(false);
+        if (manType == ControlMessageType.PairComplete)
+        {
+            OperonLog.Info($"[recv] pair-only session finished for '{authReq.DeviceName}'");
+            return;
+        }
         if (manType != ControlMessageType.TransferManifest)
             throw new InvalidDataException($"Expected TransferManifest, got {manType}.");
 

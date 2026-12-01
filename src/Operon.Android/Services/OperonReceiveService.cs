@@ -60,6 +60,41 @@ public sealed class OperonReceiveService : Service
     private bool _isReceiving;
     private long _lastNotifUpdateMs;
 
+    public static void ClearLastError()
+    {
+        LastError = null;
+        StateChanged?.Invoke();
+    }
+
+    public static string GetFriendlyDeviceName(Context context)
+    {
+        try
+        {
+            bool canReadBtName = !OperatingSystem.IsAndroidVersionAtLeast(31) ||
+                                 context.CheckSelfPermission(global::Android.Manifest.Permission.BluetoothConnect) == Permission.Granted;
+            if (canReadBtName)
+            {
+                var btMgr = (BluetoothManager?)context.GetSystemService(BluetoothService);
+                string? btName = btMgr?.Adapter?.Name;
+                if (!string.IsNullOrWhiteSpace(btName))
+                    return btName.Trim();
+            }
+        }
+        catch { }
+
+        try
+        {
+            string? settingsName = global::Android.Provider.Settings.Global.GetString(
+                context.ContentResolver,
+                global::Android.Provider.Settings.Global.DeviceName);
+            if (!string.IsNullOrWhiteSpace(settingsName))
+                return settingsName.Trim();
+        }
+        catch { }
+
+        return Build.Model ?? "Android";
+    }
+
     public override IBinder? OnBind(Intent? intent) => null;
 
     public override void OnCreate()
@@ -125,12 +160,14 @@ public sealed class OperonReceiveService : Service
         string stageDir = System.IO.Path.Combine(CacheDir!.AbsolutePath, "operon_stage");
         Directory.CreateDirectory(stageDir);
 
-        string deviceName = Build.Model ?? "Android";
-        _identity = DeviceIdentity.LoadOrCreate(Path.Combine(appDir, "android.pfx"), deviceName);
-        _trustStore = new FileTrustStore(Path.Combine(appDir, "trusted_peers.json"));
+        string deviceName = GetFriendlyDeviceName(this);
+        OperonLog.Info($"[android] deviceName='{deviceName}'");
+        _identity = DeviceIdentity.LoadOrCreate(System.IO.Path.Combine(appDir, "android.pfx"), deviceName);
+        _trustStore = new FileTrustStore(System.IO.Path.Combine(appDir, "trusted_peers.json"));
 
         _receiver = new HighSpeedReceiver(_identity, _trustStore, deviceName, stageDir);
         _receiver.PairingPinGenerated += OnPairingPinGenerated;
+        _receiver.PeerPaired += _ => StateChanged?.Invoke();
         _receiver.TransferProgressChanged += OnTransferProgressChanged;
         _receiver.FileReceived += OnFileReceived;
         _receiver.TransferCompleted += OnTransferCompleted;

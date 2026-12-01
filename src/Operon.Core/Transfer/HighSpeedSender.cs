@@ -51,6 +51,35 @@ public sealed class HighSpeedSender
         _localDeviceName = localDeviceName;
     }
 
+    /// <summary>
+    /// Pairs with a receiver explicitly via PIN without transferring any files yet.
+    /// Returns the receiver's device name once paired.
+    /// </summary>
+    public async Task<string> PairAsync(
+        IPAddress targetIp,
+        ushort targetPort,
+        Func<string, CancellationToken, Task<string?>> requestPinAsync,
+        CancellationToken cancellationToken = default,
+        IProgress<string>? status = null)
+    {
+        void Stage(string message)
+        {
+            OperonLog.Info($"[pair] {message}");
+            status?.Report(message);
+        }
+
+        await using var session = await OpenAndAuthenticateControlSessionAsync(
+            targetIp, targetPort, requestPinAsync, Stage, cancellationToken).ConfigureAwait(false);
+
+        await ProtocolFraming.WriteControlMessageAsync(
+            session.Ssl,
+            ControlMessageType.PairComplete,
+            new PairCompleteDto(true),
+            cancellationToken).ConfigureAwait(false);
+
+        return session.ServerDeviceName;
+    }
+
     public async Task<TransferResult> SendAsync(
         IPAddress targetIp,
         ushort targetPort,
@@ -80,95 +109,12 @@ public sealed class HighSpeedSender
             status?.Report(message);
         }
 
-        // 1. Open Control stream over TCP + TLS
-        Stage($"Подключение к {targetIp}:{targetPort}…");
-        var controlTcp = CreateTunedSocket();
-        await ConnectWithTimeoutAsync(controlTcp, targetIp, targetPort, ConnectTimeout, cancellationToken).ConfigureAwait(false);
+        await using var authSession = await OpenAndAuthenticateControlSessionAsync(
+            targetIp, targetPort, requestPinAsync, Stage, cancellationToken).ConfigureAwait(false);
 
-        await using var controlNetStream = new NetworkStream(controlTcp, ownsSocket: true);
-        await using var controlSsl = new SslStream(controlNetStream, leaveInnerStreamOpen: false);
-
-        Stage("TLS-рукопожатие…");
-        string? peerCertFingerprint = null;
-        using (var tlsCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
-        {
-            tlsCts.CancelAfter(HandshakeTimeout);
-            try
-            {
-                await controlSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-                {
-                    TargetHost = "operon-peer",
-                    EnabledSslProtocols = SslProtocols.None,
-                    RemoteCertificateValidationCallback = (_, cert, _, _) =>
-                    {
-                        if (cert is null) return false;
-                        peerCertFingerprint = DeviceIdentity.ComputeCertFingerprint(cert);
-                        return true;
-                    }
-                }, tlsCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new TimeoutException("Телефон не ответил на TLS-рукопожатие (проверьте, что плитка Operon включена).");
-            }
-        }
-
-        if (string.IsNullOrEmpty(peerCertFingerprint))
-            throw new AuthenticationException("Peer did not present a TLS certificate.");
-
-        await ProtocolFraming.WriteStreamHelloAsync(controlSsl, StreamRole.Control, new byte[16], 0, cancellationToken).ConfigureAwait(false);
-
-        // 2. Authenticate (automatic if already trusted, or 6-digit PIN challenge)
-        Stage("Аутентификация…");
-        await ProtocolFraming.WriteControlMessageAsync(
-            controlSsl,
-            ControlMessageType.AuthRequest,
-            new AuthRequestDto(_localDeviceName, _identity.Fingerprint, Convert.ToBase64String(_identity.CertificateDer)),
-            cancellationToken).ConfigureAwait(false);
-
-        var (challengeType, challengePayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
-        if (challengeType != ControlMessageType.AuthChallenge)
-            throw new InvalidDataException($"Expected AuthChallenge, got {challengeType}.");
-
-        var challenge = ProtocolFraming.DeserializeControl<AuthChallengeDto>(challengePayload);
-        if (!string.Equals(challenge.ServerFingerprint, peerCertFingerprint, StringComparison.OrdinalIgnoreCase))
-            throw new AuthenticationException("Server fingerprint mismatch.");
-
-        // Prove possession of our private key (replaces TLS client certificates).
-        byte[] signature = _identity.Sign(ClientAuth.BuildSignedPayload(
-            challenge.ServerNonceHex, challenge.ServerFingerprint, _identity.Fingerprint));
-        await ProtocolFraming.WriteControlMessageAsync(
-            controlSsl,
-            ControlMessageType.ClientProof,
-            new ClientProofDto(Convert.ToBase64String(signature)),
-            cancellationToken).ConfigureAwait(false);
-
-        if (challenge.PairingRequired)
-        {
-            Stage($"Ожидание PIN с телефона «{challenge.ServerDeviceName}»…");
-            string? pin = await requestPinAsync(challenge.ServerDeviceName, cancellationToken).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(pin))
-                throw new OperationCanceledException("Pairing cancelled by user.");
-
-            Stage("Проверка PIN…");
-            string proof = PairingProof.ComputeProof(pin, _identity.Fingerprint, peerCertFingerprint, challenge.ServerNonceHex);
-            await ProtocolFraming.WriteControlMessageAsync(
-                controlSsl,
-                ControlMessageType.PinVerifyRequest,
-                new PinVerifyRequestDto(proof),
-                cancellationToken).ConfigureAwait(false);
-        }
-
-        var (authResType, authResPayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
-        if (authResType != ControlMessageType.AuthResult)
-            throw new InvalidDataException($"Expected AuthResult, got {authResType}.");
-
-        var authRes = ProtocolFraming.DeserializeControl<AuthResultDto>(authResPayload);
-        if (!authRes.Success || string.IsNullOrEmpty(authRes.SessionTokenHex))
-            throw new AuthenticationException(authRes.ErrorMessage ?? "Authentication rejected by receiver.");
-
-        _trustStore.Trust(peerCertFingerprint, challenge.ServerDeviceName);
-        byte[] sessionToken = Convert.FromHexString(authRes.SessionTokenHex);
+        var controlSsl = authSession.Ssl;
+        string peerCertFingerprint = authSession.ServerFingerprint;
+        byte[] sessionToken = authSession.SessionToken;
 
         // 3. Send Transfer Manifest
         var manifestEntries = files.Select((f, idx) => new ManifestFileEntry(idx, f.RelativePath, f.Size)).ToList();
@@ -425,6 +371,124 @@ public sealed class HighSpeedSender
                 totalFiles,
                 laneSnapshots));
         }
+    }
+
+    private async Task<AuthenticatedControlSession> OpenAndAuthenticateControlSessionAsync(
+        IPAddress targetIp,
+        ushort targetPort,
+        Func<string, CancellationToken, Task<string?>> requestPinAsync,
+        Action<string> stage,
+        CancellationToken cancellationToken)
+    {
+        stage($"Подключение к {targetIp}:{targetPort}…");
+        var controlTcp = CreateTunedSocket();
+        await ConnectWithTimeoutAsync(controlTcp, targetIp, targetPort, ConnectTimeout, cancellationToken).ConfigureAwait(false);
+
+        var controlNetStream = new NetworkStream(controlTcp, ownsSocket: true);
+        var controlSsl = new SslStream(controlNetStream, leaveInnerStreamOpen: false);
+
+        try
+        {
+            stage("TLS-рукопожатие…");
+            string? peerCertFingerprint = null;
+            using (var tlsCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                tlsCts.CancelAfter(HandshakeTimeout);
+                try
+                {
+                    await controlSsl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = "operon-peer",
+                        EnabledSslProtocols = SslProtocols.None,
+                        RemoteCertificateValidationCallback = (_, cert, _, _) =>
+                        {
+                            if (cert is null) return false;
+                            peerCertFingerprint = DeviceIdentity.ComputeCertFingerprint(cert);
+                            return true;
+                        }
+                    }, tlsCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException("Телефон не ответил на TLS-рукопожатие (проверьте, что плитка Operon включена).");
+                }
+            }
+
+            if (string.IsNullOrEmpty(peerCertFingerprint))
+                throw new AuthenticationException("Peer did not present a TLS certificate.");
+
+            await ProtocolFraming.WriteStreamHelloAsync(controlSsl, StreamRole.Control, new byte[16], 0, cancellationToken).ConfigureAwait(false);
+
+            stage("Аутентификация…");
+            await ProtocolFraming.WriteControlMessageAsync(
+                controlSsl,
+                ControlMessageType.AuthRequest,
+                new AuthRequestDto(_localDeviceName, _identity.Fingerprint, Convert.ToBase64String(_identity.CertificateDer)),
+                cancellationToken).ConfigureAwait(false);
+
+            var (challengeType, challengePayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
+            if (challengeType != ControlMessageType.AuthChallenge)
+                throw new InvalidDataException($"Expected AuthChallenge, got {challengeType}.");
+
+            var challenge = ProtocolFraming.DeserializeControl<AuthChallengeDto>(challengePayload);
+            if (!string.Equals(challenge.ServerFingerprint, peerCertFingerprint, StringComparison.OrdinalIgnoreCase))
+                throw new AuthenticationException("Server fingerprint mismatch.");
+
+            byte[] signature = _identity.Sign(ClientAuth.BuildSignedPayload(
+                challenge.ServerNonceHex, challenge.ServerFingerprint, _identity.Fingerprint));
+            await ProtocolFraming.WriteControlMessageAsync(
+                controlSsl,
+                ControlMessageType.ClientProof,
+                new ClientProofDto(Convert.ToBase64String(signature)),
+                cancellationToken).ConfigureAwait(false);
+
+            if (challenge.PairingRequired)
+            {
+                stage($"Ожидание PIN с телефона «{challenge.ServerDeviceName}»…");
+                string? pin = await requestPinAsync(challenge.ServerDeviceName, cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(pin))
+                    throw new OperationCanceledException("Pairing cancelled by user.");
+
+                stage("Проверка PIN…");
+                string proof = PairingProof.ComputeProof(pin, _identity.Fingerprint, peerCertFingerprint, challenge.ServerNonceHex);
+                await ProtocolFraming.WriteControlMessageAsync(
+                    controlSsl,
+                    ControlMessageType.PinVerifyRequest,
+                    new PinVerifyRequestDto(proof),
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            var (authResType, authResPayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
+            if (authResType != ControlMessageType.AuthResult)
+                throw new InvalidDataException($"Expected AuthResult, got {authResType}.");
+
+            var authRes = ProtocolFraming.DeserializeControl<AuthResultDto>(authResPayload);
+            if (!authRes.Success || string.IsNullOrEmpty(authRes.SessionTokenHex))
+                throw new AuthenticationException(authRes.ErrorMessage ?? "Authentication rejected by receiver.");
+
+            _trustStore.Trust(peerCertFingerprint, challenge.ServerDeviceName);
+            byte[] sessionToken = Convert.FromHexString(authRes.SessionTokenHex);
+            return new AuthenticatedControlSession(controlSsl, challenge.ServerDeviceName, peerCertFingerprint, sessionToken);
+        }
+        catch
+        {
+            await controlSsl.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private sealed class AuthenticatedControlSession(
+        SslStream ssl,
+        string serverDeviceName,
+        string serverFingerprint,
+        byte[] sessionToken) : IAsyncDisposable
+    {
+        public SslStream Ssl => ssl;
+        public string ServerDeviceName => serverDeviceName;
+        public string ServerFingerprint => serverFingerprint;
+        public byte[] SessionToken => sessionToken;
+
+        public ValueTask DisposeAsync() => ssl.DisposeAsync();
     }
 
     private static Socket CreateTunedSocket()

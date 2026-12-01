@@ -21,8 +21,11 @@ public enum ControlMessageType : byte
     ManifestAck = 6,
     TransferComplete = 7,
     TransferCancel = 8,
-    ClientProof = 9
+    ClientProof = 9,
+    PairComplete = 10
 }
+
+public sealed record PairCompleteDto(bool Paired);
 
 public sealed record AuthRequestDto(string DeviceName, string CertFingerprint, string CertDerBase64);
 

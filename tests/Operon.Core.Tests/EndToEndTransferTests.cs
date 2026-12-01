@@ -115,6 +115,56 @@ public sealed class EndToEndTransferTests : IDisposable
         Assert.True(File.Exists(Path.Combine(dstDir, "Photos", "2026", "shot (1).bin")));
     }
 
+    [Fact]
+    public async Task PairAsync_PairsWithoutSendingFiles_ThenSubsequentSendRequiresNoPin()
+    {
+        string srcDir = Path.Combine(_root, "pair_src");
+        string dstDir = Path.Combine(_root, "pair_dst");
+        Directory.CreateDirectory(srcDir);
+
+        string sampleFile = Path.Combine(srcDir, "hello.txt");
+        await File.WriteAllTextAsync(sampleFile, "operon-pair-first");
+
+        using var serverId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "p_server.pfx"), "Pixel 9");
+        using var clientId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "p_client.pfx"), "WinPC");
+
+        var serverTrust = new FileTrustStore(Path.Combine(_root, "p_server_trust.json"));
+        var clientTrust = new FileTrustStore(Path.Combine(_root, "p_client_trust.json"));
+
+        await using var receiver = new HighSpeedReceiver(serverId, serverTrust, "Pixel 9 Pro", dstDir);
+        var pinTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.PairingPinGenerated += (_, pin) => pinTcs.TrySetResult(pin);
+        string? rxError = null;
+        receiver.TransferFailed += err => rxError = err;
+        receiver.Start(IPAddress.Loopback, port: 0);
+
+        var sender = new HighSpeedSender(clientId, clientTrust, "TestPC");
+        string pairedName = await sender.PairAsync(
+            IPAddress.Loopback,
+            receiver.ListeningPort,
+            async (_, ct) => await pinTcs.Task.WaitAsync(ct));
+
+        Assert.Equal("Pixel 9 Pro", pairedName);
+        Assert.Null(rxError);
+        Assert.True(clientTrust.HasTrustedPrefix(Convert.ToHexString(serverId.GetFingerprintPrefix())));
+        Assert.True(serverTrust.IsTrusted(clientId.Fingerprint));
+
+        bool askedPinOnSend = false;
+        var result = await sender.SendAsync(
+            IPAddress.Loopback,
+            receiver.ListeningPort,
+            [new TransferInputFile(sampleFile, "hello.txt", new FileInfo(sampleFile).Length)],
+            (_, _) =>
+            {
+                askedPinOnSend = true;
+                return Task.FromResult<string?>(null);
+            });
+
+        Assert.False(askedPinOnSend);
+        Assert.Equal(1, result.FilesTransferred);
+        Assert.Equal("operon-pair-first", await File.ReadAllTextAsync(Path.Combine(dstDir, "hello.txt")));
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_root, recursive: true); } catch { }

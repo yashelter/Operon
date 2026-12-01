@@ -27,6 +27,7 @@
                android:icon="@mipmap/appicon"
                android:label="@string/app_name"
                android:roundIcon="@mipmap/appicon_round"
-               android:supportsRtl="true">
+               android:supportsRtl="true"
+               android:theme="@style/Theme.Operon">
   </application>
 </manifest>

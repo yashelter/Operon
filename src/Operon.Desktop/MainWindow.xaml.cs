@@ -148,7 +148,8 @@ public partial class MainWindow : Window
             foreach (var d in devices)
             {
                 bool isSelected = _selectedDevice?.FingerprintPrefixHex == d.FingerprintPrefixHex;
-                _deviceItems.Add(new DeviceItemVm(d, isSelected));
+                bool isPaired = IsDevicePaired(d);
+                _deviceItems.Add(new DeviceItemVm(d, isSelected, isPaired));
             }
 
             DeviceStripBorder.Visibility = devices.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -168,10 +169,34 @@ public partial class MainWindow : Window
                     ViewDrop.Visibility = Visibility.Visible;
                     NetChipText.Text = "BLE READY • 6×TCP+TLS";
                     StatusSquare.Background = (Brush)FindResource("EmeraldBrush");
-                    DropTargetText.Text = $"Цель: {_selectedDevice.DeviceName} ({_selectedDevice.IpAddress}) • Download/Operon";
+                    UpdateDropTargetStatus(_selectedDevice);
                 }
             }
         });
+    }
+
+    private bool IsDevicePaired(DiscoveredDevice device) =>
+        _trustStore.HasTrustedPrefix(device.FingerprintPrefixHex) || !device.PairingRequired;
+
+    private void UpdateDropTargetStatus(DiscoveredDevice device)
+    {
+        bool isPaired = IsDevicePaired(device);
+        DropTargetText.Text = $"Цель: {device.DeviceName} ({device.IpAddress}) • Download/Operon";
+
+        if (isPaired)
+        {
+            PairStatusBadge.Background = new SolidColorBrush(Color.FromArgb(30, 16, 185, 129));
+            PairStatusText.Text = "✓ Устройство спарено";
+            PairStatusText.Foreground = (Brush)FindResource("EmeraldBrush");
+            PairButton.Content = "Переспарить";
+        }
+        else
+        {
+            PairStatusBadge.Background = new SolidColorBrush(Color.FromArgb(35, 245, 158, 11));
+            PairStatusText.Text = "Не спарено — можно спарить заранее";
+            PairStatusText.Foreground = (Brush)FindResource("AmberBrush");
+            PairButton.Content = "Спарить (PIN)";
+        }
     }
 
     private void DeviceCard_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -240,6 +265,65 @@ public partial class MainWindow : Window
         var dlg = new OpenFolderDialog { Title = "Выберите папку для отправки" };
         if (dlg.ShowDialog(this) == true && !string.IsNullOrEmpty(dlg.FolderName))
             await StartTransferAsync([dlg.FolderName]);
+    }
+
+    private async void PairDevice_Click(object sender, RoutedEventArgs e)
+    {
+        if (_selectedDevice is null || _isTransferring)
+            return;
+
+        var target = _selectedDevice;
+        _isTransferring = true;
+        _transferCts = new CancellationTokenSource();
+
+        PairButton.IsEnabled = false;
+        PairStatusText.Text = $"Подключение к {target.DeviceName}…";
+        NetChipText.Text = "PAIRING...";
+
+        var status = new Progress<string>(text =>
+        {
+            PairStatusText.Text = text;
+            NetChipText.Text = text.Length > 28 ? text[..28] + "…" : text;
+        });
+
+        try
+        {
+            string pairedName = await _sender.PairAsync(
+                target.IpAddress,
+                target.Port,
+                requestPinAsync: RequestPinFromUserAsync,
+                cancellationToken: _transferCts.Token,
+                status: status);
+
+            DoneTitleText.Text = $"Устройство «{pairedName}» спарено";
+            DoneTitleText.Foreground = (Brush)FindResource("EmeraldBrush");
+            DoneSubText.Text = "Доверительный ключ сохранён. Теперь отправка файлов пойдёт сразу без PIN.";
+            NetChipText.Text = "PAIRED";
+            ShowOnlyView(ViewDone);
+        }
+        catch (OperationCanceledException)
+        {
+            ShowOnlyView(ViewDrop);
+            UpdateDropTargetStatus(target);
+            NetChipText.Text = "BLE READY • 6×TCP+TLS";
+        }
+        catch (Exception ex)
+        {
+            OperonLog.Error("manual pairing failed", ex);
+            DoneTitleText.Text = "Ошибка спаривания";
+            DoneTitleText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#F43F5E"));
+            DoneSubText.Text = $"{OperonLog.Describe(ex)}\n\nЛог: {OperonLog.CurrentPath}";
+            NetChipText.Text = "ERROR";
+            ShowOnlyView(ViewDone);
+        }
+        finally
+        {
+            _isTransferring = false;
+            PairButton.IsEnabled = true;
+            _transferCts?.Dispose();
+            _transferCts = null;
+            OnDevicesUpdated(_deviceItems.Select(i => i.Device).ToList());
+        }
     }
 
     private async Task StartTransferAsync(IEnumerable<string> paths)
@@ -332,6 +416,12 @@ public partial class MainWindow : Window
         _pinTcs?.TrySetResult(PinInputBox.Text.Trim());
     }
 
+    private void PinInputBox_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+            ConfirmPin_Click(sender, e);
+    }
+
     private void CancelPin_Click(object sender, RoutedEventArgs e)
     {
         _pinTcs?.TrySetResult(null);
@@ -345,6 +435,8 @@ public partial class MainWindow : Window
     private void ResetToReady_Click(object sender, RoutedEventArgs e)
     {
         ShowOnlyView(_selectedDevice is null ? ViewSearch : ViewDrop);
+        if (_selectedDevice is not null)
+            UpdateDropTargetStatus(_selectedDevice);
         NetChipText.Text = _selectedDevice is null ? "BLE SCANNING..." : "BLE READY • 6×TCP+TLS";
     }
 
@@ -392,15 +484,16 @@ public partial class MainWindow : Window
     {
         public DiscoveredDevice Device { get; }
         public string DeviceName => Device.DeviceName;
-        public string Subtitle => $"{Device.IpAddress}:{Device.Port} • {(Device.PairingRequired ? "PIN" : "Paired")}";
+        public string Subtitle { get; }
         public Brush StatusBrush { get; }
         public Brush CardBackground { get; }
         public Brush CardBorder { get; }
 
-        public DeviceItemVm(DiscoveredDevice device, bool isSelected)
+        public DeviceItemVm(DiscoveredDevice device, bool isSelected, bool isPaired)
         {
             Device = device;
-            StatusBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(device.PairingRequired ? "#F59E0B" : "#10B981"));
+            Subtitle = $"{device.IpAddress}:{device.Port} • {(isPaired ? "Спарено" : "Нужен PIN")}";
+            StatusBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString(isPaired ? "#10B981" : "#F59E0B"));
             CardBackground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(isSelected ? "#172538" : "#141A26"));
             CardBorder = new SolidColorBrush((Color)ColorConverter.ConvertFromString(isSelected ? "#38BDF8" : "#243044"));
         }

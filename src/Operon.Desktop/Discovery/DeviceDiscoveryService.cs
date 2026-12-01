@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Runtime.InteropServices.WindowsRuntime;
+using Operon.Core.Diagnostics;
 using Operon.Core.Discovery;
+using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
 
 namespace Operon.Desktop.Discovery;
@@ -18,6 +20,8 @@ public sealed record DiscoveredDevice(
 public sealed class DeviceDiscoveryService : IDisposable
 {
     private readonly ConcurrentDictionary<string, DiscoveredDevice> _devices = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<ulong, string> _bleAddressNames = new();
+    private readonly ConcurrentDictionary<ulong, byte> _bleLookupInFlight = new();
     private readonly CancellationTokenSource _cts = new();
     private BluetoothLEAdvertisementWatcher? _bleWatcher;
     private Task? _lanLoopTask;
@@ -69,15 +73,54 @@ public sealed class DeviceDiscoveryService : IDisposable
                     continue;
 
                 string? localName = args.Advertisement.LocalName;
+                if (!string.IsNullOrWhiteSpace(localName))
+                    _bleAddressNames[args.BluetoothAddress] = localName.Trim();
+                else if (_bleAddressNames.TryGetValue(args.BluetoothAddress, out string? cachedName))
+                    localName = cachedName;
+
                 if (BleBeaconData.TryDecodeServiceData(bytes.AsSpan(2), localName, out var beacon) && beacon is not null)
                 {
                     UpsertBeacon(beacon, "BLE + LAN");
+
+                    if (string.IsNullOrWhiteSpace(args.Advertisement.LocalName) &&
+                        !_bleAddressNames.ContainsKey(args.BluetoothAddress) &&
+                        _bleLookupInFlight.TryAdd(args.BluetoothAddress, 1))
+                    {
+                        _ = ResolveBleDeviceNameAsync(args.BluetoothAddress, beacon.FingerprintHexPrefix);
+                    }
                 }
             }
         }
         catch
         {
             // Ignore malformed external advertisements.
+        }
+    }
+
+    private async Task ResolveBleDeviceNameAsync(ulong bluetoothAddress, string fingerprintPrefixHex)
+    {
+        try
+        {
+            using var leDevice = await BluetoothLEDevice.FromBluetoothAddressAsync(bluetoothAddress);
+            string? btName = leDevice?.Name?.Trim();
+            if (string.IsNullOrWhiteSpace(btName) || btName.StartsWith("Bluetooth ", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            _bleAddressNames[bluetoothAddress] = btName;
+            if (_devices.TryGetValue(fingerprintPrefixHex, out var existing))
+            {
+                _devices[fingerprintPrefixHex] = existing with { DeviceName = btName };
+                OperonLog.Info($"[discovery] resolved Bluetooth name '{btName}' for fp={fingerprintPrefixHex}");
+                PublishSnapshot();
+            }
+        }
+        catch
+        {
+            // Ignore BLE GATT name lookup failures.
+        }
+        finally
+        {
+            _bleLookupInFlight.TryRemove(bluetoothAddress, out _);
         }
     }
 
@@ -90,7 +133,6 @@ public sealed class DeviceDiscoveryService : IDisposable
                 var lanBeacons = await LanDiscoveryProtocol.ProbeLanAsync(TimeSpan.FromMilliseconds(900), ct).ConfigureAwait(false);
                 foreach (var beacon in lanBeacons)
                 {
-                    // Prefer richer full name from LAN probe while preserving BLE+LAN label if recently seen over BLE.
                     bool hadBle = _devices.TryGetValue(beacon.FingerprintHexPrefix, out var existing)
                                   && existing.DiscoverySource.Contains("BLE", StringComparison.Ordinal);
                     UpsertBeacon(beacon, hadBle ? "BLE + LAN" : "LAN Probe");
@@ -114,8 +156,9 @@ public sealed class DeviceDiscoveryService : IDisposable
     {
         var now = DateTimeOffset.UtcNow;
         if (!_devices.ContainsKey(beacon.FingerprintHexPrefix))
-            Operon.Core.Diagnostics.OperonLog.Info(
+            OperonLog.Info(
                 $"[discovery] found '{beacon.DeviceName}' {beacon.IpAddress}:{beacon.Port} via {source} fp={beacon.FingerprintHexPrefix}");
+
         var entry = new DiscoveredDevice(
             beacon.FingerprintHexPrefix,
             beacon.DeviceName,
@@ -127,15 +170,27 @@ public sealed class DeviceDiscoveryService : IDisposable
 
         _devices.AddOrUpdate(beacon.FingerprintHexPrefix, entry, (_, prev) =>
         {
-            // Keep fuller name if LAN probe already resolved it and BLE sent truncated name
-            string bestName = source == "BLE + LAN" && prev.DeviceName.Length > entry.DeviceName.Length
-                ? prev.DeviceName
-                : entry.DeviceName;
+            bool prevFallback = IsFallbackName(prev.DeviceName);
+            bool nextFallback = IsFallbackName(entry.DeviceName);
+
+            string bestName;
+            if (!prevFallback && nextFallback)
+                bestName = prev.DeviceName;
+            else if (prevFallback && !nextFallback)
+                bestName = entry.DeviceName;
+            else if (source == "BLE + LAN" && !prevFallback && prev.DeviceName.Length > entry.DeviceName.Length)
+                bestName = prev.DeviceName;
+            else
+                bestName = entry.DeviceName;
+
             return entry with { DeviceName = bestName };
         });
 
         PublishSnapshot();
     }
+
+    private static bool IsFallbackName(string name) =>
+        string.IsNullOrWhiteSpace(name) || name.StartsWith("Android-", StringComparison.OrdinalIgnoreCase);
 
     private void PruneStaleDevices()
     {
