@@ -36,7 +36,7 @@ public static class MediaStoreSaver
                     using (var inStream = File.OpenRead(file.SavedFullPath))
                     {
                         if (outStream is not null)
-                            inStream.CopyTo(outStream, 512 * 1024);
+                            inStream.CopyTo(outStream, 2 * 1024 * 1024);
                     }
 
                     var doneValues = new ContentValues();

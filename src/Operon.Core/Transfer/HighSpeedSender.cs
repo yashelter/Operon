@@ -17,9 +17,9 @@ namespace Operon.Core.Transfer;
 
 public sealed class HighSpeedSender
 {
-    public const int DefaultChunkSize = 4 * 1024 * 1024; // 4 MB
-    public const int DefaultStreamCount = 6;
-    private const int IoBufferSize = 512 * 1024; // 512 KB zero-alloc pooled buffer
+    public const int DefaultChunkSize = 16 * 1024 * 1024; // 16 MB
+    public const int DefaultStreamCount = 4;
+    private const int WriteSliceSize = 1024 * 1024; // 1 MB write slices for smooth telemetry & full TCP window
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(6);
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
 
@@ -95,11 +95,11 @@ public sealed class HighSpeedSender
             throw new ArgumentException("At least one file is required.", nameof(files));
 
         streamCount = Math.Clamp(streamCount, 1, 8);
-        chunkSize = Math.Clamp(chunkSize, 256 * 1024, 16 * 1024 * 1024);
+        chunkSize = Math.Clamp(chunkSize, 256 * 1024, 32 * 1024 * 1024);
 
         long totalBytes = files.Sum(f => f.Size);
-        int effectiveStreams = totalBytes < chunkSize * 2 && files.Count == 1 ? 1 : Math.Min(streamCount, Math.Max(1, files.Count + (int)(totalBytes / chunkSize)));
-        effectiveStreams = Math.Clamp(effectiveStreams, 1, streamCount);
+        int neededBySize = totalBytes <= chunkSize ? 1 : (int)Math.Ceiling((double)totalBytes / chunkSize);
+        int effectiveStreams = Math.Clamp(Math.Max(neededBySize, files.Count > 4 ? 2 : 1), 1, streamCount);
 
         var stopwatch = Stopwatch.StartNew();
 
@@ -184,7 +184,7 @@ public sealed class HighSpeedSender
                 byte streamIndex = (byte)(s + 1);
                 var laneState = laneStates[s];
                 workers[s] = RunDataWorkerAsync(
-                    targetIp, targetPort, sessionToken, streamIndex, peerCertFingerprint,
+                    targetIp, targetPort, sessionToken, streamIndex, peerCertFingerprint, chunkSize,
                     workChannel.Reader, handles, remainingChunksPerFile,
                     laneState,
                     bytesDelta => Interlocked.Add(ref totalSentBytes, bytesDelta),
@@ -210,16 +210,17 @@ public sealed class HighSpeedSender
                 throw new InvalidDataException($"Expected TransferComplete, got {doneType}.");
 
             stopwatch.Stop();
+            double finalSec = stopwatch.Elapsed.TotalSeconds;
             progress?.Report(new TransferProgressSnapshot(
                 totalBytes,
                 totalBytes,
                 100,
-                stopwatch.Elapsed.TotalSeconds > 0 ? totalBytes / stopwatch.Elapsed.TotalSeconds : totalBytes,
+                finalSec > 0 ? totalBytes / finalSec : totalBytes,
                 0,
                 Path.GetFileName(files[^1].RelativePath),
                 files.Count,
                 files.Count,
-                laneStates.Select(l => l.Snapshot(0)).ToList()));
+                laneStates.Select(l => l.Snapshot(finalSec, 0)).ToList()));
 
             double avgBps = stopwatch.Elapsed.TotalSeconds > 0 ? totalBytes / stopwatch.Elapsed.TotalSeconds : totalBytes;
             return new TransferResult(files.Count, totalBytes, stopwatch.Elapsed, avgBps);
@@ -237,6 +238,7 @@ public sealed class HighSpeedSender
         byte[] sessionToken,
         byte streamIndex,
         string expectedServerFingerprint,
+        int maxChunkSize,
         ChannelReader<ChunkWorkItem> reader,
         SafeFileHandle[] handles,
         int[] remainingChunksPerFile,
@@ -261,8 +263,7 @@ public sealed class HighSpeedSender
         await ProtocolFraming.WriteStreamHelloAsync(ssl, StreamRole.Data, sessionToken, streamIndex, ct).ConfigureAwait(false);
 
         byte[] headerBuf = new byte[ProtocolFraming.DataHeaderSize];
-        byte[] ioBuf = ArrayPool<byte>.Shared.Rent(IoBufferSize);
-        var hasher = new XxHash64();
+        byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(maxChunkSize);
 
         try
         {
@@ -270,44 +271,36 @@ public sealed class HighSpeedSender
             {
                 laneState.BeginChunk(item.ChunkId, item.FileName, item.Length);
 
-                // Compute chunk XxHash64 while streaming, or read into pooled chunk buffer if <= chunkSize.
-                // Since chunk header precedes payload, we compute chunk XxHash64 in fast ReadAsync pass (L3/page-cache hit!)
-                // then write header + stream payload directly from RandomAccess.
+                // Single-pass disk read into pooled chunk buffer -> fast in-RAM XxHash64 -> stream out to TLS socket.
                 ulong chunkHash = 0;
                 if (item.Length > 0)
                 {
-                    hasher.Reset();
-                    long pos = item.Offset;
-                    int rem = item.Length;
-                    while (rem > 0)
+                    int filled = 0;
+                    while (filled < item.Length)
                     {
-                        int read = await RandomAccess.ReadAsync(handles[item.FileId], ioBuf.AsMemory(0, Math.Min(ioBuf.Length, rem)), pos, ct).ConfigureAwait(false);
+                        int read = await RandomAccess.ReadAsync(
+                            handles[item.FileId],
+                            chunkBuf.AsMemory(filled, item.Length - filled),
+                            item.Offset + filled,
+                            ct).ConfigureAwait(false);
                         if (read == 0)
-                            throw new EndOfStreamException($"Unexpected EOF reading {item.FileName} at {pos}.");
-                        hasher.Append(ioBuf.AsSpan(0, read));
-                        pos += read;
-                        rem -= read;
+                            throw new EndOfStreamException($"Unexpected EOF reading {item.FileName} at {item.Offset + filled}.");
+                        filled += read;
                     }
-                    chunkHash = hasher.GetCurrentHashAsUInt64();
+                    chunkHash = XxHash64.HashToUInt64(chunkBuf.AsSpan(0, item.Length));
                 }
 
                 ProtocolFraming.WriteDataChunkHeader(headerBuf, item.FileId, item.Offset, item.Length, chunkHash);
                 await ssl.WriteAsync(headerBuf, ct).ConfigureAwait(false);
 
-                long writeOffset = item.Offset;
-                int left = item.Length;
-                while (left > 0)
+                int sent = 0;
+                while (sent < item.Length)
                 {
-                    int read = await RandomAccess.ReadAsync(handles[item.FileId], ioBuf.AsMemory(0, Math.Min(ioBuf.Length, left)), writeOffset, ct).ConfigureAwait(false);
-                    if (read == 0)
-                        throw new EndOfStreamException($"Unexpected EOF reading {item.FileName} at {writeOffset}.");
-
-                    await ssl.WriteAsync(ioBuf.AsMemory(0, read), ct).ConfigureAwait(false);
-                    writeOffset += read;
-                    left -= read;
-
-                    addSentBytes(read);
-                    laneState.AddBytes(read);
+                    int slice = Math.Min(WriteSliceSize, item.Length - sent);
+                    await ssl.WriteAsync(chunkBuf.AsMemory(sent, slice), ct).ConfigureAwait(false);
+                    sent += slice;
+                    addSentBytes(slice);
+                    laneState.AddBytes(slice);
                 }
 
                 laneState.CompleteChunk();
@@ -320,14 +313,14 @@ public sealed class HighSpeedSender
             await ssl.FlushAsync(ct).ConfigureAwait(false);
 
             // Drain any TLS 1.3 post-handshake tickets and wait for server close_notify so Winsock does not emit RST.
-            while (await ssl.ReadAsync(ioBuf.AsMemory(0, 16), ct).ConfigureAwait(false) > 0) { }
+            while (await ssl.ReadAsync(chunkBuf.AsMemory(0, 16), ct).ConfigureAwait(false) > 0) { }
 
             await ssl.ShutdownAsync().ConfigureAwait(false);
             laneState.SetIdle();
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(ioBuf);
+            ArrayPool<byte>.Shared.Return(chunkBuf);
         }
     }
 
@@ -341,30 +334,46 @@ public sealed class HighSpeedSender
         Stopwatch sw,
         CancellationToken ct)
     {
-        long prevBytes = 0;
+        var window = new Queue<(double TimeSec, long Bytes)>();
+        window.Enqueue((0, 0));
+        double smoothedSpeed = 0;
         double prevSec = 0;
 
         while (!ct.IsCancellationRequested)
         {
-            await Task.Delay(180, ct).ConfigureAwait(false);
+            await Task.Delay(250, ct).ConfigureAwait(false);
             long nowBytes = getSentBytes();
             double nowSec = sw.Elapsed.TotalSeconds;
             double dt = Math.Max(0.05, nowSec - prevSec);
-            double speed = (nowBytes - prevBytes) / dt;
-            prevBytes = nowBytes;
             prevSec = nowSec;
 
-            int pct = totalBytes > 0 ? (int)Math.Clamp(nowBytes * 100.0 / totalBytes, 0, 99) : 100;
-            double eta = speed > 1024 ? Math.Max(0, (totalBytes - nowBytes) / speed) : 0;
+            window.Enqueue((nowSec, nowBytes));
+            while (window.Count > 2 && nowSec - window.Peek().TimeSec > 2.5)
+                window.Dequeue();
 
-            var laneSnapshots = lanes.Select(l => l.Snapshot(dt)).ToList();
+            var oldest = window.Peek();
+            double windowDt = Math.Max(0.1, nowSec - oldest.TimeSec);
+            double windowSpeed = Math.Max(0, (nowBytes - oldest.Bytes) / windowDt);
+
+            if (smoothedSpeed <= 0)
+                smoothedSpeed = windowSpeed;
+            else
+                smoothedSpeed = smoothedSpeed * 0.72 + windowSpeed * 0.28;
+
+            double avgSpeed = nowSec > 0.2 ? nowBytes / nowSec : smoothedSpeed;
+            double etaSpeed = nowSec >= 1.5 ? (smoothedSpeed * 0.7 + avgSpeed * 0.3) : smoothedSpeed;
+
+            int pct = totalBytes > 0 ? (int)Math.Clamp(nowBytes * 100.0 / totalBytes, 0, 99) : 100;
+            double eta = etaSpeed > 1024 ? Math.Max(0, (totalBytes - nowBytes) / etaSpeed) : -1;
+
+            var laneSnapshots = lanes.Select(l => l.Snapshot(nowSec, dt)).ToList();
             string activeFile = laneSnapshots.FirstOrDefault(l => l.IsActive)?.CurrentFileName ?? string.Empty;
 
             progress.Report(new TransferProgressSnapshot(
                 totalBytes,
                 nowBytes,
                 pct,
-                speed,
+                smoothedSpeed,
                 eta,
                 activeFile,
                 getCompletedFiles(),
@@ -496,7 +505,7 @@ public sealed class HighSpeedSender
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
         {
             NoDelay = true,
-            SendBufferSize = 2 * 1024 * 1024,
+            SendBufferSize = 4 * 1024 * 1024,
             ReceiveBufferSize = 1024 * 1024
         };
         return socket;
@@ -510,9 +519,9 @@ public sealed class HighSpeedSender
         private string _fileName = "";
         private long _chunkLength;
         private long _chunkSent;
-        private long _lastSnapshotSent;
         private long _cumulativeBytes;
-        private long _lastCumulativeBytes;
+        private double _smoothedBps;
+        private readonly Queue<(double TimeSec, long Bytes)> _window = new();
         private bool _active;
 
         public void BeginChunk(long chunkId, string fileName, long length)
@@ -533,16 +542,27 @@ public sealed class HighSpeedSender
         public void CompleteChunk() => Volatile.Write(ref _chunkSent, Volatile.Read(ref _chunkLength));
         public void SetIdle() => Volatile.Write(ref _active, false);
 
-        public LaneProgress Snapshot(double dt)
+        public LaneProgress Snapshot(double nowSec, double dt)
         {
             long cum = Volatile.Read(ref _cumulativeBytes);
-            double bps = dt > 0 ? Math.Max(0, (cum - _lastCumulativeBytes) / dt) : 0;
-            _lastCumulativeBytes = cum;
+            double bps = 0;
+            if (dt > 0)
+            {
+                if (_window.Count == 0)
+                    _window.Enqueue((Math.Max(0, nowSec - dt), 0));
+                _window.Enqueue((nowSec, cum));
+                while (_window.Count > 2 && nowSec - _window.Peek().TimeSec > 2.0)
+                    _window.Dequeue();
+
+                var oldest = _window.Peek();
+                double wDt = Math.Max(0.1, nowSec - oldest.TimeSec);
+                double wBps = Math.Max(0, (cum - oldest.Bytes) / wDt);
+                _smoothedBps = _smoothedBps <= 0 ? wBps : (_smoothedBps * 0.70 + wBps * 0.30);
+                bps = _smoothedBps;
+            }
 
             long len = Volatile.Read(ref _chunkLength);
             long sent = Volatile.Read(ref _chunkSent);
-            _ = _lastSnapshotSent;
-            _lastSnapshotSent = sent;
 
             int pct = len > 0 ? (int)Math.Clamp(sent * 100.0 / len, 0, 100) : 100;
             return new LaneProgress(

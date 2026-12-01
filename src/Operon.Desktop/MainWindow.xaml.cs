@@ -1,4 +1,5 @@
 ﻿using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -197,7 +198,7 @@ public partial class MainWindow : Window
                 {
                     ViewSearch.Visibility = Visibility.Collapsed;
                     ViewDrop.Visibility = Visibility.Visible;
-                    NetChipText.Text = "BLE READY • 6×TCP+TLS";
+                    NetChipText.Text = "BLE READY • 4×TCP+TLS";
                     StatusSquare.Background = (Brush)FindResource("EmeraldBrush");
                     UpdateDropTargetStatus(_selectedDevice);
                 }
@@ -335,7 +336,7 @@ public partial class MainWindow : Window
         {
             ShowOnlyView(ViewDrop);
             UpdateDropTargetStatus(target);
-            NetChipText.Text = "BLE READY • 6×TCP+TLS";
+            NetChipText.Text = "BLE READY • 4×TCP+TLS";
         }
         catch (Exception ex)
         {
@@ -370,7 +371,11 @@ public partial class MainWindow : Window
         _transferCts = new CancellationTokenSource();
 
         ShowOnlyView(ViewTelemetry);
-        NetChipText.Text = "TRANSFERRING • 6×TCP+TLS";
+        _laneItems.Clear();
+        SpeedText.Text = "0.0 MB/s";
+        PercentText.Text = "0%";
+        EtaText.Text = "--";
+        NetChipText.Text = "TRANSFERRING • 4×TCP+TLS";
         OverallTitleText.Text = $"Передача на {target.DeviceName} • {files.Count} файл(ов)";
         OverallBytesText.Text = $"0 / {FormatBytes(files.Sum(f => f.Size))}";
         OverallProgressBar.Value = 0;
@@ -467,21 +472,46 @@ public partial class MainWindow : Window
         ShowOnlyView(_selectedDevice is null ? ViewSearch : ViewDrop);
         if (_selectedDevice is not null)
             UpdateDropTargetStatus(_selectedDevice);
-        NetChipText.Text = _selectedDevice is null ? "BLE SCANNING..." : "BLE READY • 6×TCP+TLS";
+        NetChipText.Text = _selectedDevice is null ? "BLE SCANNING..." : "BLE READY • 4×TCP+TLS";
     }
 
     private void UpdateTelemetryUi(TransferProgressSnapshot snap)
     {
         SpeedText.Text = FormatSpeed(snap.TotalBytesPerSecond);
         PercentText.Text = $"{snap.Percent}%";
-        EtaText.Text = snap.EstimatedSecondsRemaining > 0.1 ? $"{snap.EstimatedSecondsRemaining:F1}s" : "0.0s";
+        EtaText.Text = FormatEta(snap.EstimatedSecondsRemaining, snap.Percent);
         OverallBytesText.Text = $"{FormatBytes(snap.BytesTransferred)} / {FormatBytes(snap.TotalBytes)}";
         OverallProgressBar.Value = snap.Percent;
         ActiveFileText.Text = snap.CurrentFileName;
 
-        _laneItems.Clear();
-        foreach (var lane in snap.Lanes)
-            _laneItems.Add(new LaneItemVm(lane));
+        // Update existing LaneItemVm instances in-place (avoids destroying & rebuilding WPF ProgressBars every tick).
+        if (_laneItems.Count != snap.Lanes.Count)
+        {
+            _laneItems.Clear();
+            foreach (var lane in snap.Lanes)
+                _laneItems.Add(new LaneItemVm(lane));
+        }
+        else
+        {
+            for (int i = 0; i < snap.Lanes.Count; i++)
+                _laneItems[i].Update(snap.Lanes[i]);
+        }
+    }
+
+    private static string FormatEta(double seconds, int percent)
+    {
+        if (percent >= 100)
+            return "0s";
+        if (seconds < 0)
+            return "--";
+        if (seconds < 1.0)
+            return "< 1s";
+        int totalSec = (int)Math.Ceiling(seconds);
+        if (totalSec < 60)
+            return $"{totalSec}s";
+        int mins = totalSec / 60;
+        int remSec = totalSec % 60;
+        return $"{mins}m {remSec:D2}s";
     }
 
     private void ShowOnlyView(UIElement view)
@@ -529,11 +559,49 @@ public partial class MainWindow : Window
         }
     }
 
-    private sealed class LaneItemVm(LaneProgress lane)
+    private sealed class LaneItemVm : INotifyPropertyChanged
     {
-        public string LaneLabel => $"TCP #{lane.LaneIndex}";
-        public string ChunkLabel => lane.CurrentChunkId > 0 ? $"#{lane.CurrentChunkId}" : "--";
-        public int ChunkPercent => lane.ChunkPercent;
-        public string SpeedLabel => $"{lane.ChunkPercent}% • {lane.BytesPerSecond / (1024.0 * 1024.0):F1} MB/s";
+        private string _laneLabel = string.Empty;
+        private string _chunkLabel = "--";
+        private int _chunkPercent;
+        private string _speedLabel = "0% • 0.0 MB/s";
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        public string LaneLabel => _laneLabel;
+        public string ChunkLabel => _chunkLabel;
+        public int ChunkPercent => _chunkPercent;
+        public string SpeedLabel => _speedLabel;
+
+        public LaneItemVm(LaneProgress lane) => Update(lane);
+
+        public void Update(LaneProgress lane)
+        {
+            string nextLane = $"TCP #{lane.LaneIndex}";
+            string nextChunk = lane.CurrentChunkId > 0 ? $"#{lane.CurrentChunkId}" : "--";
+            int nextPct = lane.ChunkPercent;
+            string nextSpeed = $"{lane.ChunkPercent}% • {lane.BytesPerSecond / (1024.0 * 1024.0):F1} MB/s";
+
+            if (_laneLabel != nextLane)
+            {
+                _laneLabel = nextLane;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(LaneLabel)));
+            }
+            if (_chunkLabel != nextChunk)
+            {
+                _chunkLabel = nextChunk;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ChunkLabel)));
+            }
+            if (_chunkPercent != nextPct)
+            {
+                _chunkPercent = nextPct;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ChunkPercent)));
+            }
+            if (_speedLabel != nextSpeed)
+            {
+                _speedLabel = nextSpeed;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SpeedLabel)));
+            }
+        }
     }
 }

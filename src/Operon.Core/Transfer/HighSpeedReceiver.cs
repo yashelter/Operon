@@ -17,7 +17,7 @@ namespace Operon.Core.Transfer;
 
 public sealed class HighSpeedReceiver : IAsyncDisposable
 {
-    private const int IoBufferSize = 512 * 1024;
+    private const int IoBufferSize = 1024 * 1024;
 
     private readonly DeviceIdentity _identity;
     private readonly ITrustStore _trustStore;
@@ -60,7 +60,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         _cts = new CancellationTokenSource();
         _listener = new TcpListener(bindAddress ?? IPAddress.Any, port);
         _listener.Server.NoDelay = true;
-        _listener.Server.ReceiveBufferSize = 2 * 1024 * 1024;
+        _listener.Server.ReceiveBufferSize = 4 * 1024 * 1024;
         _listener.Start();
 
         ListeningPort = (ushort)((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -75,7 +75,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             {
                 var client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
                 client.NoDelay = true;
-                client.ReceiveBufferSize = 2 * 1024 * 1024;
+                client.ReceiveBufferSize = 4 * 1024 * 1024;
                 client.SendBufferSize = 1024 * 1024;
                 _ = Task.Run(() => HandleIncomingStreamAsync(client, ct), ct);
             }
