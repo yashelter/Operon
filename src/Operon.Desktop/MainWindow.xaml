@@ -192,6 +192,14 @@
                             <Button Content="Выбрать файлы" Style="{StaticResource AccentButton}" Click="PickFiles_Click" Margin="0,0,8,0" />
                             <Button Content="Выбрать папку" Style="{StaticResource ActionButton}" Click="PickFolder_Click" />
                         </StackPanel>
+                        <CheckBox x:Name="TurboModeCheckBox"
+                                  IsChecked="True"
+                                  Content="Турбо-режим (Raw TCP в домашней LAN — макс. скорость)"
+                                  Foreground="{StaticResource TextDimBrush}"
+                                  FontSize="11.5"
+                                  HorizontalAlignment="Center"
+                                  Margin="0,14,0,0"
+                                  Cursor="Hand" />
                     </StackPanel>
                 </Border>
 
@@ -277,7 +285,7 @@
                     <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSubtle}" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,0,0,10">
                         <StackPanel>
                             <DockPanel Margin="0,0,0,8">
-                                <TextBlock Text="STREAMS: 4×TCP+TLS (CHUNK 16 MB)" FontFamily="Cascadia Code, Consolas" FontSize="11" Foreground="{StaticResource TextDimBrush}" DockPanel.Dock="Left" />
+                                <TextBlock x:Name="StreamsHeaderText" Text="STREAMS: 4×TCP+TLS (CHUNK 16 MB)" FontFamily="Cascadia Code, Consolas" FontSize="11" Foreground="{StaticResource TextDimBrush}" DockPanel.Dock="Left" />
                                 <TextBlock x:Name="ActiveFileText" Text="" FontFamily="Cascadia Code, Consolas" FontSize="11" Foreground="{StaticResource CyanBrush}" HorizontalAlignment="Right" DockPanel.Dock="Right" TextTrimming="CharacterEllipsis" MaxWidth="200" />
                             </DockPanel>
 

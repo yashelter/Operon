@@ -158,15 +158,12 @@ public sealed class OperonReceiveService : Service
         LastError = null;
         PendingPin = null;
         PendingPinDevice = null;
-        string stageDir = System.IO.Path.Combine(CacheDir!.AbsolutePath, "operon_stage");
-        Directory.CreateDirectory(stageDir);
-
         string deviceName = GetFriendlyDeviceName(this);
         OperonLog.Info($"[android] deviceName='{deviceName}'");
         _identity = DeviceIdentity.LoadOrCreate(System.IO.Path.Combine(appDir, "android.pfx"), deviceName);
         _trustStore = new FileTrustStore(System.IO.Path.Combine(appDir, "trusted_peers.json"));
 
-        _receiver = new HighSpeedReceiver(_identity, _trustStore, deviceName, stageDir);
+        _receiver = new HighSpeedReceiver(_identity, _trustStore, deviceName, new MediaStoreFileStorage(this));
         _receiver.PairingPinGenerated += OnPairingPinGenerated;
         _receiver.PeerPaired += _ => StateChanged?.Invoke();
         _receiver.TransferProgressChanged += OnTransferProgressChanged;
@@ -291,7 +288,7 @@ public sealed class OperonReceiveService : Service
 
     private void OnFileReceived(ReceivedFileInfo file)
     {
-        MediaStoreSaver.PublishToDownloads(this, file);
+        OperonLog.Info($"[android] file ready: {file.SavedFullPath} ({file.Size} B)");
     }
 
     private void OnTransferCompleted(TransferResult result)
@@ -546,7 +543,7 @@ public sealed class OperonReceiveService : Service
             var pm = (PowerManager?)GetSystemService(PowerService);
             _wakeLock ??= pm?.NewWakeLock(WakeLockFlags.Partial, "Operon:TransferWakeLock");
             if (_wakeLock is { IsHeld: false })
-                _wakeLock.Acquire(30 * 60 * 1000L);
+                _wakeLock.Acquire(4L * 60 * 60 * 1000L);
 
             var wm = (WifiManager?)GetSystemService(WifiService);
             var wifiMode = OperatingSystem.IsAndroidVersionAtLeast(29) ? WifiMode.FullLowLatency : WifiMode.FullHighPerf;

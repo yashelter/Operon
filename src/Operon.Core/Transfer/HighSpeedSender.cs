@@ -89,7 +89,8 @@ public sealed class HighSpeedSender
         int streamCount = DefaultStreamCount,
         int chunkSize = DefaultChunkSize,
         CancellationToken cancellationToken = default,
-        IProgress<string>? status = null)
+        IProgress<string>? status = null,
+        bool usePlainDataStreams = false)
     {
         if (files.Count == 0)
             throw new ArgumentException("At least one file is required.", nameof(files));
@@ -123,7 +124,8 @@ public sealed class HighSpeedSender
             totalBytes,
             chunkSize,
             effectiveStreams,
-            manifestEntries);
+            manifestEntries,
+            usePlainDataStreams);
 
         await ProtocolFraming.WriteControlMessageAsync(controlSsl, ControlMessageType.TransferManifest, manifest, cancellationToken).ConfigureAwait(false);
 
@@ -184,7 +186,7 @@ public sealed class HighSpeedSender
                 byte streamIndex = (byte)(s + 1);
                 var laneState = laneStates[s];
                 workers[s] = RunDataWorkerAsync(
-                    targetIp, targetPort, sessionToken, streamIndex, peerCertFingerprint, chunkSize,
+                    targetIp, targetPort, sessionToken, streamIndex, peerCertFingerprint, chunkSize, usePlainDataStreams,
                     workChannel.Reader, handles, remainingChunksPerFile,
                     laneState,
                     bytesDelta => Interlocked.Add(ref totalSentBytes, bytesDelta),
@@ -239,6 +241,7 @@ public sealed class HighSpeedSender
         byte streamIndex,
         string expectedServerFingerprint,
         int maxChunkSize,
+        bool usePlainDataStreams,
         ChannelReader<ChunkWorkItem> reader,
         SafeFileHandle[] handles,
         int[] remainingChunksPerFile,
@@ -250,29 +253,42 @@ public sealed class HighSpeedSender
         var socket = CreateTunedSocket();
         await ConnectWithTimeoutAsync(socket, targetIp, targetPort, ConnectTimeout, ct).ConfigureAwait(false);
         await using var netStream = new NetworkStream(socket, ownsSocket: true);
-        await using var ssl = new SslStream(netStream, leaveInnerStreamOpen: false);
 
-        await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        Stream dataStream;
+        SslStream? ssl = null;
+        if (usePlainDataStreams)
         {
-            TargetHost = "operon-peer",
-            EnabledSslProtocols = SslProtocols.None,
-            RemoteCertificateValidationCallback = (_, cert, _, _) =>
-                cert is not null && string.Equals(DeviceIdentity.ComputeCertFingerprint(cert), expectedServerFingerprint, StringComparison.OrdinalIgnoreCase)
-        }, ct).ConfigureAwait(false);
-
-        await ProtocolFraming.WriteStreamHelloAsync(ssl, StreamRole.Data, sessionToken, streamIndex, ct).ConfigureAwait(false);
+            dataStream = netStream;
+        }
+        else
+        {
+            ssl = new SslStream(netStream, leaveInnerStreamOpen: false);
+            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "operon-peer",
+                EnabledSslProtocols = SslProtocols.None,
+                RemoteCertificateValidationCallback = (_, cert, _, _) =>
+                    cert is not null && string.Equals(DeviceIdentity.ComputeCertFingerprint(cert), expectedServerFingerprint, StringComparison.OrdinalIgnoreCase)
+            }, ct).ConfigureAwait(false);
+            dataStream = ssl;
+        }
 
         byte[] headerBuf = new byte[ProtocolFraming.DataHeaderSize];
-        byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(maxChunkSize);
+        byte[] bufA = ArrayPool<byte>.Shared.Rent(maxChunkSize);
+        byte[] bufB = ArrayPool<byte>.Shared.Rent(maxChunkSize);
 
         try
         {
-            await foreach (var item in reader.ReadAllAsync(ct).ConfigureAwait(false))
-            {
-                laneState.BeginChunk(item.ChunkId, item.FileName, item.Length);
+            await ProtocolFraming.WriteStreamHelloAsync(dataStream, StreamRole.Data, sessionToken, streamIndex, ct).ConfigureAwait(false);
 
-                // Single-pass disk read into pooled chunk buffer -> fast in-RAM XxHash64 -> stream out to TLS socket.
-                ulong chunkHash = 0;
+            async Task<(ChunkWorkItem Item, ulong Hash)?> LoadNextChunkAsync(byte[] targetBuf)
+            {
+                if (!await reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                    return null;
+                if (!reader.TryRead(out var item))
+                    return null;
+
+                ulong hash = 0;
                 if (item.Length > 0)
                 {
                     int filled = 0;
@@ -280,24 +296,38 @@ public sealed class HighSpeedSender
                     {
                         int read = await RandomAccess.ReadAsync(
                             handles[item.FileId],
-                            chunkBuf.AsMemory(filled, item.Length - filled),
+                            targetBuf.AsMemory(filled, item.Length - filled),
                             item.Offset + filled,
                             ct).ConfigureAwait(false);
                         if (read == 0)
                             throw new EndOfStreamException($"Unexpected EOF reading {item.FileName} at {item.Offset + filled}.");
                         filled += read;
                     }
-                    chunkHash = XxHash64.HashToUInt64(chunkBuf.AsSpan(0, item.Length));
+                    hash = XxHash64.HashToUInt64(targetBuf.AsSpan(0, item.Length));
                 }
+                return (item, hash);
+            }
 
-                ProtocolFraming.WriteDataChunkHeader(headerBuf, item.FileId, item.Offset, item.Length, chunkHash);
-                await ssl.WriteAsync(headerBuf, ct).ConfigureAwait(false);
+            // Double-buffered send: prefetch next chunk into nextBuf while currentBuf streams to the network.
+            byte[] currentBuf = bufA;
+            byte[] nextBuf = bufB;
+            var currentLoaded = await LoadNextChunkAsync(currentBuf).ConfigureAwait(false);
+
+            while (currentLoaded is { } active)
+            {
+                var prefetchTask = Task.Run(() => LoadNextChunkAsync(nextBuf), ct);
+
+                var item = active.Item;
+                laneState.BeginChunk(item.ChunkId, item.FileName, item.Length);
+
+                ProtocolFraming.WriteDataChunkHeader(headerBuf, item.FileId, item.Offset, item.Length, active.Hash);
+                await dataStream.WriteAsync(headerBuf, ct).ConfigureAwait(false);
 
                 int sent = 0;
                 while (sent < item.Length)
                 {
                     int slice = Math.Min(WriteSliceSize, item.Length - sent);
-                    await ssl.WriteAsync(chunkBuf.AsMemory(sent, slice), ct).ConfigureAwait(false);
+                    await dataStream.WriteAsync(currentBuf.AsMemory(sent, slice), ct).ConfigureAwait(false);
                     sent += slice;
                     addSentBytes(slice);
                     laneState.AddBytes(slice);
@@ -306,21 +336,28 @@ public sealed class HighSpeedSender
                 laneState.CompleteChunk();
                 if (Interlocked.Decrement(ref remainingChunksPerFile[item.FileId]) == 0)
                     onFileFinished();
+
+                currentLoaded = await prefetchTask.ConfigureAwait(false);
+                (currentBuf, nextBuf) = (nextBuf, currentBuf);
             }
 
             ProtocolFraming.WriteDataEndHeader(headerBuf);
-            await ssl.WriteAsync(headerBuf, ct).ConfigureAwait(false);
-            await ssl.FlushAsync(ct).ConfigureAwait(false);
+            await dataStream.WriteAsync(headerBuf, ct).ConfigureAwait(false);
+            await dataStream.FlushAsync(ct).ConfigureAwait(false);
 
-            // Drain any TLS 1.3 post-handshake tickets and wait for server close_notify so Winsock does not emit RST.
-            while (await ssl.ReadAsync(chunkBuf.AsMemory(0, 16), ct).ConfigureAwait(false) > 0) { }
+            // Wait for graceful server EOF (drains TLS 1.3 tickets on SslStream or FIN on Raw TCP) to avoid Winsock RST.
+            while (await dataStream.ReadAsync(bufA.AsMemory(0, 16), ct).ConfigureAwait(false) > 0) { }
 
-            await ssl.ShutdownAsync().ConfigureAwait(false);
+            if (ssl is not null)
+                await ssl.ShutdownAsync().ConfigureAwait(false);
             laneState.SetIdle();
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(chunkBuf);
+            if (ssl is not null)
+                await ssl.DisposeAsync().ConfigureAwait(false);
+            ArrayPool<byte>.Shared.Return(bufA);
+            ArrayPool<byte>.Shared.Return(bufB);
         }
     }
 

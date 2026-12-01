@@ -44,7 +44,8 @@ public sealed record TransferManifestDto(
     long TotalBytes,
     int ChunkSize,
     int StreamCount,
-    IReadOnlyList<ManifestFileEntry> Files);
+    IReadOnlyList<ManifestFileEntry> Files,
+    bool UsePlainDataStreams = false);
 
 public sealed record ManifestAckDto(bool Accepted, string? ErrorMessage);
 

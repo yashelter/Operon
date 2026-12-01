@@ -22,7 +22,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
     private readonly DeviceIdentity _identity;
     private readonly ITrustStore _trustStore;
     private readonly string _deviceName;
-    private readonly string _destinationRoot;
+    private readonly IReceivedFileStorage _storage;
 
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
@@ -44,11 +44,20 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         ITrustStore trustStore,
         string deviceName,
         string destinationRoot)
+        : this(identity, trustStore, deviceName, new DirectoryFileStorage(destinationRoot))
+    {
+    }
+
+    public HighSpeedReceiver(
+        DeviceIdentity identity,
+        ITrustStore trustStore,
+        string deviceName,
+        IReceivedFileStorage storage)
     {
         _identity = identity;
         _trustStore = trustStore;
         _deviceName = deviceName;
-        _destinationRoot = destinationRoot;
+        _storage = storage;
     }
 
     public void Start(IPAddress? bindAddress = null, int port = 0)
@@ -56,7 +65,6 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         if (_listener is not null)
             return;
 
-        Directory.CreateDirectory(_destinationRoot);
         _cts = new CancellationTokenSource();
         _listener = new TcpListener(bindAddress ?? IPAddress.Any, port);
         _listener.Server.NoDelay = true;
@@ -96,11 +104,29 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         using var _ = tcpClient;
         string remote = tcpClient.Client.RemoteEndPoint?.ToString() ?? "?";
         await using var netStream = tcpClient.GetStream();
-        await using var ssl = new SslStream(netStream, leaveInnerStreamOpen: false);
 
         try
         {
-            OperonLog.Info($"[recv] incoming connection from {remote}");
+            // Peek first 4 bytes to distinguish Turbo Raw TCP data streams ("OPRN") from TLS ClientHello (0x16...).
+            bool isPlainOperon = await PeekIsPlainMagicAsync(tcpClient.Client, ct).ConfigureAwait(false);
+            if (isPlainOperon)
+            {
+                var (role, sessionToken, streamIndex) = await ProtocolFraming.ReadStreamHelloAsync(netStream, ct).ConfigureAwait(false);
+                if (role != StreamRole.Data)
+                    throw new AuthenticationException("Control streams must use TLS.");
+
+                string tokenHex = Convert.ToHexString(sessionToken);
+                if (!_sessions.TryGetValue(tokenHex, out var session))
+                    throw new InvalidOperationException("Unknown or expired transfer session token.");
+                if (!session.Manifest.UsePlainDataStreams)
+                    throw new AuthenticationException("Plain TCP data streams were not negotiated for this session.");
+
+                await HandleDataStreamAsync(netStream, ssl: null, session, streamIndex, ct).ConfigureAwait(false);
+                return;
+            }
+
+            await using var ssl = new SslStream(netStream, leaveInnerStreamOpen: false);
+            OperonLog.Info($"[recv] incoming TLS connection from {remote}");
             using (var tlsCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 tlsCts.CancelAfter(TimeSpan.FromSeconds(15));
@@ -113,24 +139,44 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             }
             OperonLog.Info($"[recv] TLS established with {remote} ({ssl.SslProtocol})");
 
-            var (role, sessionToken, streamIndex) = await ProtocolFraming.ReadStreamHelloAsync(ssl, ct).ConfigureAwait(false);
-            if (role == StreamRole.Control)
+            var (tlsRole, tlsToken, tlsStreamIndex) = await ProtocolFraming.ReadStreamHelloAsync(ssl, ct).ConfigureAwait(false);
+            if (tlsRole == StreamRole.Control)
             {
                 await HandleControlSessionAsync(ssl, ct).ConfigureAwait(false);
             }
-            else if (role == StreamRole.Data)
+            else if (tlsRole == StreamRole.Data)
             {
-                string tokenHex = Convert.ToHexString(sessionToken);
+                string tokenHex = Convert.ToHexString(tlsToken);
                 if (!_sessions.TryGetValue(tokenHex, out var session))
                     throw new InvalidOperationException("Unknown or expired transfer session token.");
 
-                await HandleDataStreamAsync(ssl, session, streamIndex, ct).ConfigureAwait(false);
+                await HandleDataStreamAsync(ssl, ssl, session, tlsStreamIndex, ct).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             OperonLog.Error($"[recv] connection from {remote} failed", ex);
             TransferFailed?.Invoke(OperonLog.Describe(ex));
+        }
+    }
+
+    private static async Task<bool> PeekIsPlainMagicAsync(Socket socket, CancellationToken ct)
+    {
+        byte[] peek = new byte[4];
+        using var peekCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        peekCts.CancelAfter(TimeSpan.FromSeconds(10));
+
+        // MSG_PEEK returns whatever bytes are currently in the kernel buffer (may be < 4 on fragmented packets).
+        while (true)
+        {
+            int n = await socket.ReceiveAsync(peek, SocketFlags.Peek, peekCts.Token).ConfigureAwait(false);
+            if (n == 0)
+                throw new EndOfStreamException("Connection closed before stream header.");
+            if (n >= 4)
+                return peek.AsSpan(0, 4).SequenceEqual(ProtocolFraming.Magic);
+            if (peek[0] != ProtocolFraming.Magic[0])
+                return false;
+            await Task.Delay(5, peekCts.Token).ConfigureAwait(false);
         }
     }
 
@@ -254,7 +300,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             throw new InvalidDataException($"Expected TransferManifest, got {manType}.");
 
         var manifest = ProtocolFraming.DeserializeControl<TransferManifestDto>(manPayload);
-        using var session = new ActiveSession(tokenHex, manifest, _destinationRoot);
+        using var session = new ActiveSession(tokenHex, manifest, _storage);
 
         try
         {
@@ -307,22 +353,24 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             ssl, ControlMessageType.AuthResult, new AuthResultDto(false, null, reason), ct);
     }
 
-    private async Task HandleDataStreamAsync(SslStream ssl, ActiveSession session, byte streamIndex, CancellationToken ct)
+    private async Task HandleDataStreamAsync(Stream dataStream, SslStream? ssl, ActiveSession session, byte streamIndex, CancellationToken ct)
     {
         byte[] header = new byte[ProtocolFraming.DataHeaderSize];
-        byte[] ioBuf = ArrayPool<byte>.Shared.Rent(IoBufferSize);
+        byte[] bufA = ArrayPool<byte>.Shared.Rent(IoBufferSize);
+        byte[] bufB = ArrayPool<byte>.Shared.Rent(IoBufferSize);
         var hasher = new XxHash64();
 
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                await ssl.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+                await dataStream.ReadExactlyAsync(header, ct).ConfigureAwait(false);
                 var (frameType, fileId, offset, length, expectedHash) = ProtocolFraming.ReadDataHeader(header);
 
                 if (frameType == ProtocolFraming.DataFrameEnd)
                 {
-                    await ssl.ShutdownAsync().ConfigureAwait(false);
+                    if (ssl is not null)
+                        await ssl.ShutdownAsync().ConfigureAwait(false);
                     break;
                 }
                 if (frameType != ProtocolFraming.DataFrameChunk)
@@ -336,20 +384,35 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
                 long writePos = offset;
                 int remaining = length;
 
+                // Double-buffered receive: overlap network ReadAsync with flash RandomAccess.WriteAsync.
+                byte[] currentBuf = bufA;
+                byte[] otherBuf = bufB;
+                Task? pendingWrite = null;
+
                 while (remaining > 0)
                 {
-                    int toRead = Math.Min(ioBuf.Length, remaining);
-                    int read = await ssl.ReadAsync(ioBuf.AsMemory(0, toRead), ct).ConfigureAwait(false);
+                    int toRead = Math.Min(currentBuf.Length, remaining);
+                    int read = await dataStream.ReadAsync(currentBuf.AsMemory(0, toRead), ct).ConfigureAwait(false);
                     if (read == 0)
                         throw new EndOfStreamException($"Stream #{streamIndex} closed mid-chunk.");
 
-                    hasher.Append(ioBuf.AsSpan(0, read));
-                    await RandomAccess.WriteAsync(targetFile.Handle!, ioBuf.AsMemory(0, read), writePos, ct).ConfigureAwait(false);
+                    hasher.Append(currentBuf.AsSpan(0, read));
+
+                    if (pendingWrite is not null)
+                        await pendingWrite.ConfigureAwait(false);
+
+                    long posForWrite = writePos;
+                    byte[] bufForWrite = currentBuf;
+                    pendingWrite = RandomAccess.WriteAsync(targetFile.Handle, bufForWrite.AsMemory(0, read), posForWrite, ct).AsTask();
 
                     writePos += read;
                     remaining -= read;
                     session.AddBytesReceived(read);
+                    (currentBuf, otherBuf) = (otherBuf, currentBuf);
                 }
+
+                if (pendingWrite is not null)
+                    await pendingWrite.ConfigureAwait(false);
 
                 ulong actualHash = length > 0 ? hasher.GetCurrentHashAsUInt64() : 0;
                 if (actualHash != expectedHash)
@@ -367,7 +430,8 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(ioBuf);
+            ArrayPool<byte>.Shared.Return(bufA);
+            ArrayPool<byte>.Shared.Return(bufB);
         }
     }
 
@@ -426,7 +490,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
     {
         public string TokenHex { get; }
         public TransferManifestDto Manifest { get; }
-        private readonly string _destinationRoot;
+        private readonly IReceivedFileStorage _storage;
         private readonly FileState[] _files;
         private readonly Stopwatch _sw = Stopwatch.StartNew();
         private readonly CancellationTokenSource _allCompletedCts = new();
@@ -443,11 +507,11 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         public TimeSpan Elapsed => _sw.Elapsed;
         public CancellationToken AllCompletedToken => _allCompletedCts.Token;
 
-        public ActiveSession(string tokenHex, TransferManifestDto manifest, string destinationRoot)
+        public ActiveSession(string tokenHex, TransferManifestDto manifest, IReceivedFileStorage storage)
         {
             TokenHex = tokenHex;
             Manifest = manifest;
-            _destinationRoot = destinationRoot;
+            _storage = storage;
             _files = new FileState[manifest.Files.Count];
             _remainingFiles = manifest.Files.Count;
         }
@@ -458,14 +522,9 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             {
                 var entry = Manifest.Files[i];
                 string sanitized = PathSanitizer.SanitizeRelativePath(entry.RelativePath);
-                string finalPath = PathSanitizer.GetUniqueDestinationPath(_destinationRoot, sanitized);
-                string tempPath = finalPath + ".operon.part";
+                var storageHandle = _storage.OpenForWrite(sanitized, entry.Size);
 
-                var handle = File.OpenHandle(tempPath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite, FileOptions.Asynchronous | FileOptions.RandomAccess);
-                if (entry.Size > 0)
-                    RandomAccess.SetLength(handle, entry.Size);
-
-                _files[i] = new FileState(sanitized, tempPath, finalPath, entry.Size, handle, () =>
+                _files[i] = new FileState(sanitized, entry.Size, storageHandle, () =>
                 {
                     if (Interlocked.Decrement(ref _remainingFiles) == 0)
                     {
@@ -501,9 +560,8 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         {
             foreach (var f in _files)
             {
-                f.CloseHandle();
-                File.Move(f.TempPath, f.FinalPath, overwrite: true);
-                onFileReceived(new ReceivedFileInfo(f.RelativePath, f.FinalPath, f.Size));
+                f.Commit();
+                onFileReceived(new ReceivedFileInfo(f.RelativePath, f.DisplayPath, f.Size));
             }
         }
 
@@ -511,32 +569,23 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         {
             _allCompletedCts.Dispose();
             foreach (var f in _files)
-            {
                 f?.Dispose();
-                if (f is not null && File.Exists(f.TempPath))
-                {
-                    try { File.Delete(f.TempPath); } catch { }
-                }
-            }
         }
     }
 
     private sealed class FileState(
         string relativePath,
-        string tempPath,
-        string finalPath,
         long size,
-        SafeFileHandle handle,
+        IReceivedFileHandle storageHandle,
         Action onCompleted) : IDisposable
     {
         private long _bytesWritten;
         private int _completed;
 
         public string RelativePath { get; } = relativePath;
-        public string TempPath { get; } = tempPath;
-        public string FinalPath { get; } = finalPath;
+        public string DisplayPath => storageHandle.DisplayPath;
         public long Size { get; } = size;
-        public SafeFileHandle? Handle { get; private set; } = handle;
+        public SafeFileHandle Handle => storageHandle.Handle;
 
         public void AddBytesWritten(int delta)
         {
@@ -545,12 +594,8 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
                 onCompleted();
         }
 
-        public void CloseHandle()
-        {
-            Handle?.Dispose();
-            Handle = null;
-        }
+        public void Commit() => storageHandle.Commit();
 
-        public void Dispose() => CloseHandle();
+        public void Dispose() => storageHandle.Dispose();
     }
 }

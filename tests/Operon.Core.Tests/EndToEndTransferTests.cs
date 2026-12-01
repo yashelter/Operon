@@ -165,6 +165,44 @@ public sealed class EndToEndTransferTests : IDisposable
         Assert.Equal("operon-pair-first", await File.ReadAllTextAsync(Path.Combine(dstDir, "hello.txt")));
     }
 
+    [Fact]
+    public async Task TurboRawTcpTransfer_TransfersMultiChunkExactBytes_WithTlsControlAuth()
+    {
+        string srcDir = Path.Combine(_root, "turbo_src");
+        string dstDir = Path.Combine(_root, "turbo_dst");
+        Directory.CreateDirectory(srcDir);
+
+        string bigFile = Path.Combine(srcDir, "movie_chunked.bin");
+        byte[] bigBytes = RandomNumberGenerator.GetBytes(9 * 1024 * 1024 + 777);
+        await File.WriteAllBytesAsync(bigFile, bigBytes);
+
+        using var serverId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "t_server.pfx"), "TabS11");
+        using var clientId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "t_client.pfx"), "WinPC");
+
+        var serverTrust = new FileTrustStore(Path.Combine(_root, "t_server_trust.json"));
+        var clientTrust = new FileTrustStore(Path.Combine(_root, "t_client_trust.json"));
+        serverTrust.Trust(clientId.Fingerprint, "WinPC");
+
+        await using var receiver = new HighSpeedReceiver(serverId, serverTrust, "Tab S11", dstDir);
+        string? rxError = null;
+        receiver.TransferFailed += err => rxError = err;
+        receiver.Start(IPAddress.Loopback, port: 0);
+
+        var sender = new HighSpeedSender(clientId, clientTrust, "WinPC");
+        var res = await sender.SendAsync(
+            IPAddress.Loopback,
+            receiver.ListeningPort,
+            [new TransferInputFile(bigFile, "movie_chunked.bin", bigBytes.Length)],
+            (_, _) => Task.FromResult<string?>(null),
+            streamCount: 4,
+            chunkSize: 2 * 1024 * 1024,
+            usePlainDataStreams: true);
+
+        Assert.Null(rxError);
+        Assert.Equal(1, res.FilesTransferred);
+        Assert.Equal(bigBytes, await File.ReadAllBytesAsync(Path.Combine(dstDir, "movie_chunked.bin")));
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_root, recursive: true); } catch { }

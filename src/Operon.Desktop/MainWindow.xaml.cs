@@ -370,12 +370,14 @@ public partial class MainWindow : Window
         _isTransferring = true;
         _transferCts = new CancellationTokenSource();
 
+        bool useTurbo = TurboModeCheckBox.IsChecked == true;
         ShowOnlyView(ViewTelemetry);
         _laneItems.Clear();
         SpeedText.Text = "0.0 MB/s";
         PercentText.Text = "0%";
         EtaText.Text = "--";
-        NetChipText.Text = "TRANSFERRING • 4×TCP+TLS";
+        StreamsHeaderText.Text = useTurbo ? "STREAMS: 4×RAW-TCP TURBO (16 MB)" : "STREAMS: 4×TCP+TLS (16 MB)";
+        NetChipText.Text = useTurbo ? "TURBO • 4×RAW-TCP" : "TRANSFERRING • 4×TCP+TLS";
         OverallTitleText.Text = $"Передача на {target.DeviceName} • {files.Count} файл(ов)";
         OverallBytesText.Text = $"0 / {FormatBytes(files.Sum(f => f.Size))}";
         OverallProgressBar.Value = 0;
@@ -398,7 +400,8 @@ public partial class MainWindow : Window
                 streamCount: HighSpeedSender.DefaultStreamCount,
                 chunkSize: HighSpeedSender.DefaultChunkSize,
                 cancellationToken: _transferCts.Token,
-                status: status);
+                status: status,
+                usePlainDataStreams: useTurbo);
 
             DoneTitleText.Text = $"Доставлено за {result.Elapsed.TotalSeconds:F1} сек";
             DoneTitleText.Foreground = (Brush)FindResource("EmeraldBrush");
