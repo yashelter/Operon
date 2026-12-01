@@ -328,10 +328,23 @@
             </Grid>
 
             <!-- Footer -->
-            <Border Grid.Row="4" BorderBrush="{StaticResource BorderBrushSubtle}" BorderThickness="0,1,0,0" Padding="16,9">
+            <Border Grid.Row="4" BorderBrush="{StaticResource BorderBrushSubtle}" BorderThickness="0,1,0,0" Padding="16,8">
                 <DockPanel>
-                    <TextBlock x:Name="FooterLeftText" Text="BLE DISCOVERY + LAN DATA" FontFamily="Cascadia Code, Consolas" FontSize="10.5" Foreground="{StaticResource TextMuteBrush}" DockPanel.Dock="Left" />
-                    <TextBlock x:Name="FooterRightText" Text="NET10 • TLS 1.3" FontFamily="Cascadia Code, Consolas" FontSize="10.5" Foreground="{StaticResource TextMuteBrush}" HorizontalAlignment="Right" DockPanel.Dock="Right" />
+                    <TextBlock x:Name="FooterLeftText" Text="BLE DISCOVERY + LAN DATA" FontFamily="Cascadia Code, Consolas" FontSize="10.5" Foreground="{StaticResource TextMuteBrush}" VerticalAlignment="Center" DockPanel.Dock="Left" />
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Right" VerticalAlignment="Center">
+                        <TextBlock x:Name="FooterRightText" Text="NET10 • TLS 1.3" FontFamily="Cascadia Code, Consolas" FontSize="10.5" Foreground="{StaticResource TextMuteBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                        <Button x:Name="CheckUpdateButton"
+                                Content="↻"
+                                ToolTip="Проверить обновления на GitHub"
+                                Click="CheckUpdateManual_Click"
+                                Width="22"
+                                Height="20"
+                                FontSize="12"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Foreground="{StaticResource CyanBrush}"
+                                Cursor="Hand" />
+                    </StackPanel>
                 </DockPanel>
             </Border>
         </Grid>

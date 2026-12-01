@@ -59,33 +59,63 @@ public partial class MainWindow : Window
             : "LAN PROBE ACTIVE (NO BLE RADIO)";
         FooterRightText.Text = $"v{currentVer} • NET10 • TLS 1.3";
 
-        _ = CheckForUpdatesAsync(asm, currentVer);
+        _ = CheckForUpdatesAsync(asm, currentVer, manual: false);
     }
 
-    private async Task CheckForUpdatesAsync(Assembly asm, Version currentVer)
+    private async void CheckUpdateManual_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdating)
+            return;
+        var asm = Assembly.GetExecutingAssembly();
+        var currentVer = GitHubReleaseUpdater.GetAssemblyVersion(asm);
+        await CheckForUpdatesAsync(asm, currentVer, manual: true);
+    }
+
+    private async Task CheckForUpdatesAsync(Assembly asm, Version currentVer, bool manual)
     {
         try
         {
-            await Task.Delay(1200).ConfigureAwait(false);
+            if (!manual)
+                await Task.Delay(1200).ConfigureAwait(false);
+            else
+                await Dispatcher.InvokeAsync(() => FooterRightText.Text = "Проверка обновлений…");
+
             string repo = GitHubReleaseUpdater.GetConfiguredRepository(asm);
+            OperonLog.Info($"[update] checking {repo} (current=v{currentVer}, manual={manual})");
+
             var update = await GitHubReleaseUpdater.CheckLatestAsync(
                 repo,
                 currentVer,
                 GitHubReleaseUpdater.SelectWindowsInstallerAsset).ConfigureAwait(false);
 
             if (update is null)
+            {
+                OperonLog.Info($"[update] up to date (v{currentVer})");
+                if (manual)
+                {
+                    await Dispatcher.InvokeAsync(() => FooterRightText.Text = $"v{currentVer} • Актуальна");
+                }
                 return;
+            }
 
+            OperonLog.Info($"[update] found {update.TagName} ({update.Asset.Name})");
             await Dispatcher.InvokeAsync(() =>
             {
                 _pendingUpdate = update;
+                FooterRightText.Text = $"v{currentVer} • Доступна {update.TagName}";
                 UpdateBannerText.Text = $"Доступно обновление {update.TagName} (текущая v{currentVer})";
+                InstallUpdateButton.IsEnabled = true;
+                InstallUpdateButton.Content = "Обновить";
                 UpdateBanner.Visibility = Visibility.Visible;
             });
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore offline or rate-limited update check errors silently.
+            OperonLog.Error("[update] check failed", ex);
+            if (manual)
+            {
+                await Dispatcher.InvokeAsync(() => FooterRightText.Text = $"v{currentVer} • Ошибка проверки");
+            }
         }
     }
 
