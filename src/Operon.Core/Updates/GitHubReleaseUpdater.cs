@@ -22,7 +22,8 @@ public static class GitHubReleaseUpdater
     {
         var client = new HttpClient
         {
-            Timeout = TimeSpan.FromSeconds(15)
+            // Per-operation timeouts are enforced with CancellationTokenSource so large 50 MB installer downloads never abort at 15s.
+            Timeout = Timeout.InfiniteTimeSpan
         };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("Operon", "1.0"));
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
@@ -116,12 +117,14 @@ public static class GitHubReleaseUpdater
             return null;
 
         string url = $"https://api.github.com/repos/{repository.Trim('/')}/releases/latest";
-        using var resp = await Http.GetAsync(url, cancellationToken).ConfigureAwait(false);
+        using var apiCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        apiCts.CancelAfter(TimeSpan.FromSeconds(15));
+        using var resp = await Http.GetAsync(url, apiCts.Token).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
             return null;
 
-        await using var stream = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        var dto = await JsonSerializer.DeserializeAsync<GitHubReleaseDto>(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+        await using var stream = await resp.Content.ReadAsStreamAsync(apiCts.Token).ConfigureAwait(false);
+        var dto = await JsonSerializer.DeserializeAsync<GitHubReleaseDto>(stream, cancellationToken: apiCts.Token).ConfigureAwait(false);
         if (dto is null || dto.Draft || dto.Prerelease)
             return null;
 
@@ -164,20 +167,22 @@ public static class GitHubReleaseUpdater
             Directory.CreateDirectory(dir);
 
         string tempPath = destinationFilePath + ".download";
-        using var resp = await Http.GetAsync(asset.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        using var dlCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        dlCts.CancelAfter(TimeSpan.FromMinutes(10));
+        using var resp = await Http.GetAsync(asset.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, dlCts.Token).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
 
         long totalBytes = resp.Content.Headers.ContentLength ?? asset.Size;
-        await using (var src = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
+        await using (var src = await resp.Content.ReadAsStreamAsync(dlCts.Token).ConfigureAwait(false))
         await using (var dst = File.Create(tempPath))
         {
             byte[] buffer = new byte[128 * 1024];
             long readTotal = 0;
             int lastPct = -1;
             int read;
-            while ((read = await src.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+            while ((read = await src.ReadAsync(buffer, dlCts.Token).ConfigureAwait(false)) > 0)
             {
-                await dst.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                await dst.WriteAsync(buffer.AsMemory(0, read), dlCts.Token).ConfigureAwait(false);
                 readTotal += read;
                 if (totalBytes > 0 && progress is not null)
                 {

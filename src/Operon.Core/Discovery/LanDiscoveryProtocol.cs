@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -73,15 +74,26 @@ public static class LanDiscoveryProtocol
         udp.Client.ReceiveTimeout = (int)timeout.TotalMilliseconds;
 
         byte[] req = BuildProbeRequest();
-        var target = new IPEndPoint(IPAddress.Broadcast, BleBeaconData.LanProbePort);
-        try
+        var targets = new HashSet<IPAddress> { IPAddress.Broadcast };
+        foreach (var bcast in GetLanSubnetBroadcasts())
+            targets.Add(bcast);
+
+        bool sentAny = false;
+        foreach (var ip in targets)
         {
-            await udp.SendAsync(req, req.Length, target).ConfigureAwait(false);
+            try
+            {
+                await udp.SendAsync(req, req.Length, new IPEndPoint(ip, BleBeaconData.LanProbePort)).ConfigureAwait(false);
+                sentAny = true;
+            }
+            catch
+            {
+                // Ignore unreachable interfaces.
+            }
         }
-        catch
-        {
+
+        if (!sentAny)
             return Array.Empty<BleBeaconData>();
-        }
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         linked.CancelAfter(timeout);
@@ -107,5 +119,37 @@ public static class LanDiscoveryProtocol
         }
 
         return results.Values.ToList();
+    }
+
+    private static IEnumerable<IPAddress> GetLanSubnetBroadcasts()
+    {
+        var list = new List<IPAddress>();
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up ||
+                    nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+                    continue;
+
+                foreach (var uni in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (uni.Address.AddressFamily != AddressFamily.InterNetwork || uni.IPv4Mask is null)
+                        continue;
+
+                    byte[] ip = uni.Address.GetAddressBytes();
+                    if (LanIpSelector.IsNonRoutableOrTestNet(ip) || !LanIpSelector.IsRfc1918Private(ip))
+                        continue;
+
+                    byte[] mask = uni.IPv4Mask.GetAddressBytes();
+                    byte[] bcast = new byte[4];
+                    for (int i = 0; i < 4; i++)
+                        bcast[i] = (byte)(ip[i] | ~mask[i]);
+                    list.Add(new IPAddress(bcast));
+                }
+            }
+        }
+        catch { }
+        return list;
     }
 }

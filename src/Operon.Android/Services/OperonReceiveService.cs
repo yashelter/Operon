@@ -177,15 +177,20 @@ public sealed class OperonReceiveService : Service
         ActivePort = _receiver.ListeningPort;
 
         NetIPAddress? wifiIp = GetLocalWifiIpAddress();
+        OperonLog.Info($"[android] selected LAN IP={wifiIp?.ToString() ?? "none"} port={ActivePort}");
         if (wifiIp is not null)
             StartBleAdvertising(wifiIp, ActivePort, deviceName);
 
-        StartLanProbeResponder(deviceName, wifiIp ?? NetIPAddress.Loopback, ActivePort);
+        if (wifiIp is not null)
+            StartLanProbeResponder(deviceName, wifiIp, ActivePort);
 
         IsRunning = true;
-        LastStatusText = $"Порт :{ActivePort} • BLE+LAN";
+        LastStatusText = wifiIp is not null ? $"{wifiIp}:{ActivePort}" : $"Нет Wi-Fi (:{ActivePort})";
 
-        var notif = BuildStatusNotification("Ожидание отправки с ПК", $"LAN :{ActivePort} • автовыкл 10 мин");
+        string statusSub = wifiIp is not null
+            ? $"LAN {wifiIp}:{ActivePort} • автовыкл 10 мин"
+            : $"Wi-Fi не найден (:{ActivePort}) • включите Wi-Fi";
+        var notif = BuildStatusNotification("Ожидание отправки с ПК", statusSub);
         if (OperatingSystem.IsAndroidVersionAtLeast(29))
         {
             StartForeground(NotificationStatusId, notif, ForegroundService.TypeConnectedDevice | ForegroundService.TypeDataSync);
@@ -417,16 +422,53 @@ public sealed class OperonReceiveService : Service
 
     private NetIPAddress? GetLocalWifiIpAddress()
     {
+        var candidates = new List<NetworkInterfaceCandidate>();
+
+        // 1. Enumerate physical OS network interfaces (immune to ActiveNetwork pointing at VPN tun0!).
+        try
+        {
+            var ifaces = Java.Net.NetworkInterface.NetworkInterfaces;
+            while (ifaces is not null && ifaces.HasMoreElements)
+            {
+                if (ifaces.NextElement() is not Java.Net.NetworkInterface iface)
+                    continue;
+                if (!iface.IsUp || iface.IsLoopback)
+                    continue;
+
+                string name = iface.Name ?? string.Empty;
+                var addrs = iface.InetAddresses;
+                while (addrs is not null && addrs.HasMoreElements)
+                {
+                    if (addrs.NextElement() is Java.Net.Inet4Address v4 &&
+                        !v4.IsLoopbackAddress &&
+                        v4.HostAddress is not null &&
+                        NetIPAddress.TryParse(v4.HostAddress, out var parsed))
+                    {
+                        candidates.Add(new NetworkInterfaceCandidate(name, parsed, IsUp: true));
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            OperonLog.Error("[android] Java NetworkInterface scan failed", ex);
+        }
+
+        var selected = LanIpSelector.SelectBestLanIpv4(candidates);
+        if (selected is not null)
+            return selected;
+
+        // 2. Fallback: ConnectivityManager active Wi-Fi network ONLY if it is NOT a VPN.
         try
         {
             var cm = (ConnectivityManager?)GetSystemService(ConnectivityService);
-            if (cm is null) return null;
-
-            var active = cm.ActiveNetwork;
-            if (active is not null)
+            var active = cm?.ActiveNetwork;
+            if (cm is not null && active is not null)
             {
                 var caps = cm.GetNetworkCapabilities(active);
-                if (caps is not null && caps.HasTransport(TransportType.Wifi))
+                if (caps is not null &&
+                    caps.HasTransport(TransportType.Wifi) &&
+                    !caps.HasTransport(TransportType.Vpn))
                 {
                     var link = cm.GetLinkProperties(active);
                     if (link?.LinkAddresses is not null)
@@ -436,7 +478,7 @@ public sealed class OperonReceiveService : Service
                             if (la.Address is Java.Net.Inet4Address v4 && !v4.IsLoopbackAddress && v4.HostAddress is not null &&
                                 NetIPAddress.TryParse(v4.HostAddress, out var parsed))
                             {
-                                return parsed;
+                                candidates.Add(new NetworkInterfaceCandidate(link.InterfaceName ?? "wlan0", parsed, IsUp: true));
                             }
                         }
                     }
@@ -444,7 +486,8 @@ public sealed class OperonReceiveService : Service
             }
         }
         catch { }
-        return null;
+
+        return LanIpSelector.SelectBestLanIpv4(candidates);
     }
 
     private void AcquireActiveTransferLocks()

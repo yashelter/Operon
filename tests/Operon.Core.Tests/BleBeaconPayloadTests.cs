@@ -52,4 +52,32 @@ public sealed class BleBeaconPayloadTests
         Assert.Equal(IPAddress.Parse("10.0.0.15"), parsed.IpAddress);
         Assert.Equal((ushort)49152, parsed.Port);
     }
+
+    [Fact]
+    public void LanIpSelector_SkipsVpnTunAndTestNet_PicksWlan0LanIp()
+    {
+        var candidates = new[]
+        {
+            new NetworkInterfaceCandidate("tun0", IPAddress.Parse("192.0.2.1")),
+            new NetworkInterfaceCandidate("tun1", IPAddress.Parse("10.8.0.2")),
+            new NetworkInterfaceCandidate("rmnet_data0", IPAddress.Parse("100.64.12.5")),
+            new NetworkInterfaceCandidate("wlan0", IPAddress.Parse("192.168.1.42")),
+            new NetworkInterfaceCandidate("lo", IPAddress.Parse("127.0.0.1"))
+        };
+
+        var picked = LanIpSelector.SelectBestLanIpv4(candidates);
+        Assert.Equal(IPAddress.Parse("192.168.1.42"), picked);
+    }
+
+    [Fact]
+    public void LanIpSelector_RejectsFakeVpnRangesEvenOnUnknownInterfaceName()
+    {
+        var candidates = new[]
+        {
+            new NetworkInterfaceCandidate("vpn_iface", IPAddress.Parse("192.0.2.1")),
+            new NetworkInterfaceCandidate("clash0", IPAddress.Parse("198.18.0.1"))
+        };
+
+        Assert.Null(LanIpSelector.SelectBestLanIpv4(candidates));
+    }
 }
