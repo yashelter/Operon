@@ -296,7 +296,7 @@
                                                     <TextBlock Text="{Binding ChunkLabel}" FontFamily="Cascadia Code, Consolas" FontSize="10" Foreground="{StaticResource CyanBrush}" />
                                                 </Border>
                                             </StackPanel>
-                                            <ProgressBar Grid.Column="1" Minimum="0" Maximum="100" Value="{Binding ChunkPercent}" Height="6" VerticalAlignment="Center" Margin="6,0" Background="#1F2937" Foreground="{StaticResource EmeraldBrush}" BorderThickness="0" />
+                                            <ProgressBar Grid.Column="1" Minimum="0" Maximum="100" Value="{Binding ChunkPercent, Mode=OneWay}" Height="6" VerticalAlignment="Center" Margin="6,0" Background="#1F2937" Foreground="{StaticResource EmeraldBrush}" BorderThickness="0" />
                                             <TextBlock Grid.Column="2" Text="{Binding SpeedLabel}" FontFamily="Cascadia Code, Consolas" FontSize="11" Foreground="{StaticResource TextDimBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                         </Grid>
                                     </DataTemplate>
