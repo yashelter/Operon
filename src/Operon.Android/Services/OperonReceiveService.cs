@@ -57,6 +57,7 @@ public sealed class OperonReceiveService : Service
 
     private PowerManager.WakeLock? _wakeLock;
     private WifiManager.WifiLock? _wifiLock;
+    private ConnectivityManager.NetworkCallback? _wifiNetworkCallback;
     private bool _isReceiving;
     private long _lastNotifUpdateMs;
 
@@ -173,10 +174,14 @@ public sealed class OperonReceiveService : Service
         _receiver.TransferCompleted += OnTransferCompleted;
         _receiver.TransferFailed += OnTransferFailed;
 
-        _receiver.Start(NetIPAddress.Any, port: 0);
-        ActivePort = _receiver.ListeningPort;
+        // Bind process sockets to the physical Wi-Fi network (NOT_VPN) so TCP SYN-ACK and data
+        // route directly over wlan0 instead of being captured by an active Android VPN (tun0).
+        BindProcessToPhysicalWifi();
 
         NetIPAddress? wifiIp = GetLocalWifiIpAddress();
+        _receiver.Start(wifiIp ?? NetIPAddress.Any, port: 0);
+        ActivePort = _receiver.ListeningPort;
+
         OperonLog.Info($"[android] selected LAN IP={wifiIp?.ToString() ?? "none"} port={ActivePort}");
         if (wifiIp is not null)
             StartBleAdvertising(wifiIp, ActivePort, deviceName);
@@ -420,6 +425,50 @@ public sealed class OperonReceiveService : Service
         }
     }
 
+    private void BindProcessToPhysicalWifi()
+    {
+        try
+        {
+            var cm = (ConnectivityManager?)GetSystemService(ConnectivityService);
+            if (cm is null)
+                return;
+
+            var ready = new ManualResetEventSlim(false);
+            var callback = new WifiBindCallback(cm, ready);
+            var request = new NetworkRequest.Builder()
+                .AddTransportType(TransportType.Wifi)!
+                .AddCapability(NetCapability.NotVpn)!
+                .Build()!;
+
+            _wifiNetworkCallback = callback;
+            cm.RequestNetwork(request, callback);
+            ready.Wait(500);
+            ready.Dispose();
+        }
+        catch (Exception ex)
+        {
+            OperonLog.Error("[android] BindProcessToPhysicalWifi failed", ex);
+        }
+    }
+
+    private void UnbindProcessFromWifi()
+    {
+        try
+        {
+            var cm = (ConnectivityManager?)GetSystemService(ConnectivityService);
+            if (cm is null)
+                return;
+
+            cm.BindProcessToNetwork(null);
+            if (_wifiNetworkCallback is not null)
+            {
+                cm.UnregisterNetworkCallback(_wifiNetworkCallback);
+                _wifiNetworkCallback = null;
+            }
+        }
+        catch { }
+    }
+
     private NetIPAddress? GetLocalWifiIpAddress()
     {
         var candidates = new List<NetworkInterfaceCandidate>();
@@ -583,6 +632,7 @@ public sealed class OperonReceiveService : Service
         _idleTimer = null;
         _serviceCts?.Cancel();
         ReleaseActiveTransferLocks();
+        UnbindProcessFromWifi();
 
         try
         {
@@ -610,6 +660,34 @@ public sealed class OperonReceiveService : Service
         public override void OnStartFailure(AdvertiseFailure errorCode)
         {
             Debug.WriteLine($"[Operon.Android] BLE advertise failed: {errorCode}");
+        }
+    }
+
+    private sealed class WifiBindCallback(ConnectivityManager cm, ManualResetEventSlim ready)
+        : ConnectivityManager.NetworkCallback
+    {
+        public override void OnAvailable(Network network)
+        {
+            base.OnAvailable(network);
+            try
+            {
+                bool bound = cm.BindProcessToNetwork(network);
+                OperonLog.Info($"[android] bound process to physical Wi-Fi network (ok={bound})");
+            }
+            catch (Exception ex)
+            {
+                OperonLog.Error("[android] BindProcessToNetwork threw", ex);
+            }
+            finally
+            {
+                try { ready.Set(); } catch { }
+            }
+        }
+
+        public override void OnLost(Network network)
+        {
+            base.OnLost(network);
+            try { cm.BindProcessToNetwork(null); } catch { }
         }
     }
 }
