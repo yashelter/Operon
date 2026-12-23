@@ -48,6 +48,19 @@
                     </StackPanel>
 
                     <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                        <Button x:Name="ReceiverToggleButton"
+                                Content="Приём: ВКЛ"
+                                Click="ReceiverToggle_Click"
+                                ToolTip="Включить/выключить приём файлов на этом ПК"
+                                Background="#132A24"
+                                BorderBrush="#10B981"
+                                BorderThickness="1"
+                                Foreground="{StaticResource EmeraldBrush}"
+                                FontFamily="Cascadia Code, Consolas"
+                                FontSize="10.5"
+                                Padding="8,3"
+                                Margin="0,0,8,0"
+                                Cursor="Hand" />
                         <Border Background="#16283D" CornerRadius="6" Padding="8,4" Margin="0,0,10,0" VerticalAlignment="Center">
                             <TextBlock x:Name="NetChipText" Text="BLE SCANNING..." FontFamily="Cascadia Code, Consolas" FontSize="11" Foreground="{StaticResource CyanBrush}" />
                         </Border>
@@ -95,42 +108,107 @@
                 </ItemsControl>
             </Border>
 
-            <!-- Optional Self-Update Banner -->
-            <Border x:Name="UpdateBanner"
-                    Grid.Row="2"
-                    Visibility="Collapsed"
-                    Background="#10253B"
-                    BorderBrush="#1E3A5F"
-                    BorderThickness="0,0,0,1"
-                    Padding="14,8">
-                <DockPanel>
-                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                        <Ellipse Width="7" Height="7" Fill="{StaticResource CyanBrush}" Margin="0,0,8,0" />
-                        <TextBlock x:Name="UpdateBannerText"
-                                   Text="Доступно обновление"
-                                   FontSize="12"
-                                   FontWeight="SemiBold"
-                                   Foreground="{StaticResource TextBrush}" />
+            <!-- Optional Self-Update & Incoming Receiver Banners -->
+            <StackPanel Grid.Row="2">
+                <Border x:Name="UpdateBanner"
+                        Visibility="Collapsed"
+                        Background="#10253B"
+                        BorderBrush="#1E3A5F"
+                        BorderThickness="0,0,0,1"
+                        Padding="14,8">
+                    <DockPanel>
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                            <Ellipse Width="7" Height="7" Fill="{StaticResource CyanBrush}" Margin="0,0,8,0" />
+                            <TextBlock x:Name="UpdateBannerText"
+                                       Text="Доступно обновление"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextBrush}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                            <Button x:Name="InstallUpdateButton"
+                                    Content="Обновить"
+                                    Style="{StaticResource AccentButton}"
+                                    Padding="10,4"
+                                    FontSize="11.5"
+                                    Click="InstallUpdate_Click"
+                                    Margin="0,0,6,0" />
+                            <Button Content="✕"
+                                    Click="DismissUpdate_Click"
+                                    Width="24"
+                                    Height="24"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    Foreground="{StaticResource TextDimBrush}"
+                                    Cursor="Hand" />
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <Border x:Name="IncomingBanner"
+                        Visibility="Collapsed"
+                        Background="#102A24"
+                        BorderBrush="#1F5145"
+                        BorderThickness="0,0,0,1"
+                        Padding="14,8">
+                    <StackPanel>
+                        <DockPanel>
+                            <TextBlock x:Name="IncomingTitleText"
+                                       Text="Входящая передача..."
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextBrush}"
+                                       VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis"
+                                       MaxWidth="310"
+                                       DockPanel.Dock="Left" />
+                            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                                <Border x:Name="IncomingPinBadge"
+                                        Visibility="Collapsed"
+                                        Background="#0A0D14"
+                                        BorderBrush="{StaticResource AmberBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="6"
+                                        Padding="8,2"
+                                        Margin="0,0,8,0">
+                                    <TextBlock x:Name="IncomingPinText"
+                                               Text="000000"
+                                               FontFamily="Cascadia Code, Consolas"
+                                               FontSize="14"
+                                               FontWeight="Bold"
+                                               Foreground="{StaticResource AmberBrush}" />
+                                </Border>
+                                <Button x:Name="OpenReceivedFolderButton"
+                                        Content="Открыть"
+                                        Visibility="Collapsed"
+                                        Click="OpenSaveDir_Click"
+                                        Padding="8,2"
+                                        FontSize="10.5"
+                                        Margin="0,0,4,0"
+                                        Style="{StaticResource ActionButton}" />
+                                <Button Content="✕"
+                                        Click="DismissIncoming_Click"
+                                        Width="22"
+                                        Height="22"
+                                        Background="Transparent"
+                                        BorderThickness="0"
+                                        Foreground="{StaticResource TextDimBrush}"
+                                        Cursor="Hand" />
+                            </StackPanel>
+                        </DockPanel>
+                        <ProgressBar x:Name="IncomingProgressBar"
+                                     Visibility="Collapsed"
+                                     Minimum="0"
+                                     Maximum="100"
+                                     Value="0"
+                                     Height="5"
+                                     Margin="0,6,0,0"
+                                     Background="#1F2937"
+                                     Foreground="{StaticResource EmeraldBrush}"
+                                     BorderThickness="0" />
                     </StackPanel>
-                    <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
-                        <Button x:Name="InstallUpdateButton"
-                                Content="Обновить"
-                                Style="{StaticResource AccentButton}"
-                                Padding="10,4"
-                                FontSize="11.5"
-                                Click="InstallUpdate_Click"
-                                Margin="0,0,6,0" />
-                        <Button Content="✕"
-                                Click="DismissUpdate_Click"
-                                Width="24"
-                                Height="24"
-                                Background="Transparent"
-                                BorderThickness="0"
-                                Foreground="{StaticResource TextDimBrush}"
-                                Cursor="Hand" />
-                    </StackPanel>
-                </DockPanel>
-            </Border>
+                </Border>
+            </StackPanel>
 
             <!-- Main Body Views -->
             <Grid Grid.Row="3" Margin="16">
@@ -144,14 +222,21 @@
                         Padding="28,36">
                     <StackPanel HorizontalAlignment="Center">
                         <Ellipse Width="38" Height="38" Stroke="{StaticResource CyanBrush}" StrokeThickness="2" Margin="0,0,0,14" />
-                        <TextBlock Text="Поиск Android-устройств по BLE + LAN..." FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Center" />
-                        <TextBlock Text="Включите плитку Operon в шторке быстрых настроек телефона. Оба устройства должны быть в одной локальной сети."
+                        <TextBlock Text="Поиск устройств (Android / ПК) по BLE + LAN..." FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" HorizontalAlignment="Center" />
+                        <TextBlock Text="Включите приём на втором устройстве (Android или ПК). Оба устройства должны быть в одной локальной сети."
                                    TextWrapping="Wrap"
                                    TextAlignment="Center"
                                    MaxWidth="340"
                                    FontSize="12"
                                    Foreground="{StaticResource TextDimBrush}"
                                    Margin="0,8,0,0" />
+                        <TextBlock x:Name="SearchReceiverInfoText"
+                                   Text=""
+                                   FontFamily="Cascadia Code, Consolas"
+                                   FontSize="11"
+                                   Foreground="{StaticResource EmeraldBrush}"
+                                   Margin="0,12,0,0"
+                                   HorizontalAlignment="Center" />
                     </StackPanel>
                 </Border>
 
@@ -240,7 +325,7 @@
                     </StackPanel>
                 </Border>
 
-                <!-- View 4: Live Telemetry -->
+                <!-- View 4: Live Telemetry & Transfer Queue -->
                 <StackPanel x:Name="ViewTelemetry" Visibility="Collapsed">
                     <Grid Margin="0,0,0,10">
                         <Grid.ColumnDefinitions>
@@ -258,7 +343,7 @@
                         </Border>
                         <Border Grid.Column="2" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSubtle}" BorderThickness="1" CornerRadius="10" Padding="12,10">
                             <StackPanel>
-                                <TextBlock Text="Общий прогресс" FontSize="11" Foreground="{StaticResource TextMuteBrush}" />
+                                <TextBlock Text="Текущий файл" FontSize="11" Foreground="{StaticResource TextMuteBrush}" />
                                 <TextBlock x:Name="PercentText" Text="0%" FontFamily="Cascadia Code, Consolas" FontSize="17" FontWeight="Bold" Foreground="{StaticResource EmeraldBrush}" Margin="0,3,0,0" />
                             </StackPanel>
                         </Border>
@@ -274,7 +359,7 @@
                     <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSubtle}" BorderThickness="1" CornerRadius="10" Padding="12,10" Margin="0,0,0,10">
                         <StackPanel>
                             <DockPanel Margin="0,0,0,7">
-                                <TextBlock x:Name="OverallTitleText" Text="Передача..." FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" DockPanel.Dock="Left" />
+                                <TextBlock x:Name="OverallTitleText" Text="Передача..." FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" DockPanel.Dock="Left" TextTrimming="CharacterEllipsis" MaxWidth="320" />
                                 <TextBlock x:Name="OverallBytesText" Text="0 / 0 MB" FontFamily="Cascadia Code, Consolas" FontSize="11" Foreground="{StaticResource TextDimBrush}" HorizontalAlignment="Right" DockPanel.Dock="Right" />
                             </DockPanel>
                             <ProgressBar x:Name="OverallProgressBar" Minimum="0" Maximum="100" Value="0" Height="8" Background="#1F2937" Foreground="{StaticResource CyanBrush}" BorderThickness="0" />
@@ -313,9 +398,51 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Queue List -->
+                    <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSubtle}" BorderThickness="1" CornerRadius="10" Padding="10" Margin="0,0,0,10">
+                        <StackPanel>
+                            <DockPanel Margin="2,0,2,6">
+                                <TextBlock x:Name="QueueSummaryText" Text="ОЧЕРЕДЬ" FontFamily="Cascadia Code, Consolas" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextMuteBrush}" VerticalAlignment="Center" DockPanel.Dock="Left" />
+                                <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                                    <Button x:Name="RetryFailedButton" Content="↻ Повторить ошибки" Visibility="Collapsed" Click="RetryFailed_Click" Padding="8,2" FontSize="10.5" Margin="0,0,6,0" Style="{StaticResource ActionButton}" />
+                                    <Button Content="+ Добавить" Click="PickFiles_Click" Padding="8,2" FontSize="10.5" Margin="0,0,6,0" Style="{StaticResource ActionButton}" />
+                                    <Button Content="Очистить готовые" Click="ClearCompleted_Click" Padding="8,2" FontSize="10.5" Style="{StaticResource ActionButton}" />
+                                </StackPanel>
+                            </DockPanel>
+                            <ScrollViewer MaxHeight="135" VerticalScrollBarVisibility="Auto">
+                                <ItemsControl x:Name="QueueItemsControl">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="#0E121A" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="7" Padding="8,5" Margin="0,2" ToolTip="{Binding ErrorMessage}">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                        <TextBlock Text="{Binding FileName}" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{Binding SizeText}" FontFamily="Cascadia Code, Consolas" FontSize="9.5" Foreground="{StaticResource TextMuteBrush}" />
+                                                    </StackPanel>
+                                                    <TextBlock Grid.Column="1" Text="{Binding StatusText}" FontFamily="Cascadia Code, Consolas" FontSize="10.5" Foreground="{Binding StatusBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                    <Button Grid.Column="2" Content="↻" ToolTip="Повторить отправку" Visibility="{Binding RetryVisibility}" Click="RetryQueueItem_Click" Tag="{Binding}" Width="24" Height="22" Padding="0" FontSize="12" Margin="0,0,4,0" Style="{StaticResource ActionButton}" />
+                                                    <Button Grid.Column="3" Content="✕" ToolTip="Убрать из очереди" Visibility="{Binding RemoveVisibility}" Click="RemoveQueueItem_Click" Tag="{Binding}" Width="24" Height="22" Padding="0" FontSize="10" Style="{StaticResource ActionButton}" />
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
+                        </StackPanel>
+                    </Border>
+
                     <DockPanel>
-                        <TextBlock Text="XxHash64 • RandomAccess I/O" FontFamily="Cascadia Code, Consolas" FontSize="11" Foreground="{StaticResource TextDimBrush}" VerticalAlignment="Center" DockPanel.Dock="Left" />
-                        <Button Content="Остановить" Style="{StaticResource ActionButton}" Click="AbortTransfer_Click" HorizontalAlignment="Right" DockPanel.Dock="Right" />
+                        <TextBlock Text="Можно перетаскивать файлы прямо во время передачи" FontSize="10.5" Foreground="{StaticResource TextMuteBrush}" VerticalAlignment="Center" DockPanel.Dock="Left" />
+                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                            <Button x:Name="BackFromQueueButton" Content="К выбору" Visibility="Collapsed" Style="{StaticResource ActionButton}" Click="ResetToReady_Click" Margin="0,0,8,0" />
+                            <Button x:Name="AbortButton" Content="Остановить" Style="{StaticResource ActionButton}" Click="AbortTransfer_Click" />
+                        </StackPanel>
                     </DockPanel>
                 </StackPanel>
 
@@ -338,7 +465,19 @@
             <!-- Footer -->
             <Border Grid.Row="4" BorderBrush="{StaticResource BorderBrushSubtle}" BorderThickness="0,1,0,0" Padding="16,8">
                 <DockPanel>
-                    <TextBlock x:Name="FooterLeftText" Text="BLE DISCOVERY + LAN DATA" FontFamily="Cascadia Code, Consolas" FontSize="10.5" Foreground="{StaticResource TextMuteBrush}" VerticalAlignment="Center" DockPanel.Dock="Left" />
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Left">
+                        <TextBlock x:Name="FooterLeftText" Text="BLE DISCOVERY + LAN DATA" FontFamily="Cascadia Code, Consolas" FontSize="10.5" Foreground="{StaticResource TextMuteBrush}" VerticalAlignment="Center" />
+                        <Button x:Name="SaveDirButton"
+                                Content="Папка приёма"
+                                Click="PickSaveDir_Click"
+                                ToolTip="Выбрать папку для сохранения входящих файлов на этом ПК"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Foreground="{StaticResource CyanBrush}"
+                                FontSize="10.5"
+                                Margin="10,0,0,0"
+                                Cursor="Hand" />
+                    </StackPanel>
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Right" VerticalAlignment="Center">
                         <TextBlock x:Name="FooterRightText" Text="NET10 • TLS 1.3" FontFamily="Cascadia Code, Consolas" FontSize="10.5" Foreground="{StaticResource TextMuteBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
                         <Button x:Name="CheckUpdateButton"

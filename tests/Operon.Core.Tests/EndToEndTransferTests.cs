@@ -203,6 +203,130 @@ public sealed class EndToEndTransferTests : IDisposable
         Assert.Equal(bigBytes, await File.ReadAllBytesAsync(Path.Combine(dstDir, "movie_chunked.bin")));
     }
 
+    [Fact]
+    public async Task MultiFileTransfer_CommitsEachFileImmediatelyUponCompletion()
+    {
+        string srcDir = Path.Combine(_root, "imm_src");
+        string dstDir = Path.Combine(_root, "imm_dst");
+        Directory.CreateDirectory(srcDir);
+
+        string smallFile = Path.Combine(srcDir, "first_small.bin");
+        byte[] smallBytes = RandomNumberGenerator.GetBytes(32 * 1024);
+        await File.WriteAllBytesAsync(smallFile, smallBytes);
+
+        string bigFile = Path.Combine(srcDir, "second_large.bin");
+        byte[] bigBytes = RandomNumberGenerator.GetBytes(6 * 1024 * 1024);
+        await File.WriteAllBytesAsync(bigFile, bigBytes);
+
+        using var serverId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "i_server.pfx"), "Pixel");
+        using var clientId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "i_client.pfx"), "WinPC");
+
+        var serverTrust = new FileTrustStore(Path.Combine(_root, "i_server_trust.json"));
+        var clientTrust = new FileTrustStore(Path.Combine(_root, "i_client_trust.json"));
+        serverTrust.Trust(clientId.Fingerprint, "WinPC");
+
+        await using var receiver = new HighSpeedReceiver(serverId, serverTrust, "Pixel", dstDir);
+        bool firstWasCommittedOnEvent = false;
+        var receivedNames = new List<string>();
+        receiver.FileReceived += info =>
+        {
+            lock (receivedNames)
+            {
+                receivedNames.Add(info.RelativePath);
+                if (info.RelativePath == "first_small.bin")
+                    firstWasCommittedOnEvent = File.Exists(info.SavedFullPath);
+            }
+        };
+        receiver.Start(IPAddress.Loopback, port: 0);
+
+        var sender = new HighSpeedSender(clientId, clientTrust, "WinPC");
+        await sender.SendAsync(
+            IPAddress.Loopback,
+            receiver.ListeningPort,
+            [
+                new TransferInputFile(smallFile, "first_small.bin", smallBytes.Length),
+                new TransferInputFile(bigFile, "second_large.bin", bigBytes.Length)
+            ],
+            (_, _) => Task.FromResult<string?>(null),
+            streamCount: 2,
+            chunkSize: 1024 * 1024,
+            usePlainDataStreams: true);
+
+        Assert.True(firstWasCommittedOnEvent);
+        Assert.Contains("first_small.bin", receivedNames);
+        Assert.Contains("second_large.bin", receivedNames);
+    }
+
+    [Fact]
+    public void BleBeaconAndLanProbe_PreservePeerKindAndBackwardCompatibility()
+    {
+        byte[] prefix = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        var ip = IPAddress.Parse("192.168.1.42");
+
+        byte[] desktopEncoded = Operon.Core.Discovery.BleBeaconData.EncodeServiceData(
+            ip, 51841, prefix, Operon.Core.Discovery.BleBeaconFlags.IsDesktop | Operon.Core.Discovery.BleBeaconFlags.PairingRequired);
+        Assert.True(Operon.Core.Discovery.BleBeaconData.TryDecodeServiceData(desktopEncoded, null, out var desktopBeacon));
+        Assert.NotNull(desktopBeacon);
+        Assert.True(desktopBeacon.IsDesktop);
+        Assert.Equal(Operon.Core.Discovery.PeerKind.Desktop, desktopBeacon.Kind);
+        Assert.StartsWith("PC-", desktopBeacon.DeviceName);
+
+        byte[] resp = Operon.Core.Discovery.LanDiscoveryProtocol.BuildProbeResponse(
+            desktopBeacon with { DeviceName = "Workstation" });
+        Assert.True(Operon.Core.Discovery.LanDiscoveryProtocol.TryParseProbeResponse(resp, out var parsedDesktop));
+        Assert.NotNull(parsedDesktop);
+        Assert.True(parsedDesktop.IsDesktop);
+        Assert.Equal("Workstation", parsedDesktop.DeviceName);
+
+        // Older packet without IsDesktop field should default to Android
+        byte[] legacyJson = System.Text.Encoding.UTF8.GetBytes(
+            """{"Magic":"OPERON_HERE","DeviceName":"Pixel 9","IpAddress":"192.168.1.50","Port":51841,"FingerprintPrefixHex":"AABBCCDDEEFF","PairingRequired":false}""");
+        Assert.True(Operon.Core.Discovery.LanDiscoveryProtocol.TryParseProbeResponse(legacyJson, out var parsedLegacy));
+        Assert.NotNull(parsedLegacy);
+        Assert.False(parsedLegacy.IsDesktop);
+        Assert.Equal(Operon.Core.Discovery.PeerKind.Android, parsedLegacy.Kind);
+    }
+
+    [Fact]
+    public async Task SendAsync_WithCustomOutgoingFileSource_TransfersExactBytes()
+    {
+        string srcDir = Path.Combine(_root, "custom_src");
+        string dstDir = Path.Combine(_root, "custom_dst");
+        Directory.CreateDirectory(srcDir);
+
+        string filePath = Path.Combine(srcDir, "payload.bin");
+        byte[] data = RandomNumberGenerator.GetBytes(512 * 1024 + 99);
+        await File.WriteAllBytesAsync(filePath, data);
+
+        using var serverId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "c_server.pfx"), "DesktopRx");
+        using var clientId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "c_client.pfx"), "PhoneTx");
+
+        var serverTrust = new FileTrustStore(Path.Combine(_root, "c_server_trust.json"));
+        var clientTrust = new FileTrustStore(Path.Combine(_root, "c_client_trust.json"));
+        serverTrust.Trust(clientId.Fingerprint, "PhoneTx");
+
+        await using var receiver = new HighSpeedReceiver(serverId, serverTrust, "DesktopRx", dstDir);
+        receiver.Start(IPAddress.Loopback, port: 0);
+
+        IOutgoingFileSource[] sources =
+        [
+            new LocalPathFileSource(new TransferInputFile(filePath, "from_phone.bin", data.Length))
+        ];
+
+        var sender = new HighSpeedSender(clientId, clientTrust, "PhoneTx");
+        var res = await sender.SendAsync(
+            IPAddress.Loopback,
+            receiver.ListeningPort,
+            sources,
+            (_, _) => Task.FromResult<string?>(null),
+            streamCount: 2,
+            chunkSize: 256 * 1024,
+            usePlainDataStreams: true);
+
+        Assert.Equal(1, res.FilesTransferred);
+        Assert.Equal(data, await File.ReadAllBytesAsync(Path.Combine(dstDir, "from_phone.bin")));
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_root, recursive: true); } catch { }

@@ -9,7 +9,14 @@ public enum BleBeaconFlags : byte
 {
     None = 0,
     PairingRequired = 1 << 0,
-    Busy = 1 << 1
+    Busy = 1 << 1,
+    IsDesktop = 1 << 2
+}
+
+public enum PeerKind : byte
+{
+    Android = 0,
+    Desktop = 1
 }
 
 /// <summary>
@@ -68,7 +75,8 @@ public sealed record BleBeaconData(
         ushort port = BinaryPrimitives.ReadUInt16BigEndian(serviceData.Slice(5, 2));
         byte[] prefix = serviceData.Slice(7, FingerprintPrefixLength).ToArray();
 
-        string cleanName = string.IsNullOrWhiteSpace(deviceName) ? $"Android-{Convert.ToHexString(prefix[..2])}" : deviceName.Trim();
+        string fallbackPrefix = flags.HasFlag(BleBeaconFlags.IsDesktop) ? "PC" : "Android";
+        string cleanName = string.IsNullOrWhiteSpace(deviceName) ? $"{fallbackPrefix}-{Convert.ToHexString(prefix[..2])}" : deviceName.Trim();
         result = new BleBeaconData(version, flags, ip, port, prefix, cleanName);
         return true;
     }
@@ -101,4 +109,6 @@ public sealed record BleBeaconData(
     }
 
     public string FingerprintHexPrefix => Convert.ToHexString(FingerprintPrefix);
+    public bool IsDesktop => Flags.HasFlag(BleBeaconFlags.IsDesktop);
+    public PeerKind Kind => IsDesktop ? PeerKind.Desktop : PeerKind.Android;
 }

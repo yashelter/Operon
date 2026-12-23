@@ -1,6 +1,8 @@
 using System.Reflection;
 using Android;
 using Android.App;
+using Android.Bluetooth;
+using Android.Bluetooth.LE;
 using Android.Content;
 using Android.Content.PM;
 using Android.Graphics;
@@ -11,15 +13,20 @@ using Android.Views;
 using Android.Widget;
 using Operon.Android.Providers;
 using Operon.Android.Services;
+using Operon.Core.Discovery;
 using Operon.Core.Security;
 using Operon.Core.Updates;
+using AndroidUri = global::Android.Net.Uri;
 
 namespace Operon.Android;
 
-[Activity(Label = "@string/app_name", MainLauncher = true)]
+[Activity(Label = "@string/app_name", MainLauncher = true, LaunchMode = LaunchMode.SingleTop, Exported = true)]
+[IntentFilter([Intent.ActionSend], Categories = [Intent.CategoryDefault], DataMimeType = "*/*")]
+[IntentFilter([Intent.ActionSendMultiple], Categories = [Intent.CategoryDefault], DataMimeType = "*/*")]
 public sealed class MainActivity : Activity
 {
     private const int RequestPermissionsCode = 4001;
+    private const int RequestPickFilesCode = 4002;
 
     private TextView? _deviceNameChip;
     private View? _statusDot;
@@ -39,8 +46,27 @@ public sealed class MainActivity : Activity
 
     private TextView? _updateStatusText;
     private Button? _updateButton;
+    private EditText? _savePathInput;
+    private TextView? _savePathStatusText;
 
     private LinearLayout? _trustedListLayout;
+
+    // Outgoing send / Share Target UI
+    private TextView? _sendFilesText;
+    private CheckBox? _sendTurboCheckBox;
+    private TextView? _sendStatusText;
+    private ProgressBar? _sendProgressBar;
+    private Button? _sendCancelButton;
+    private Button? _scanPeersButton;
+    private LinearLayout? _peersListLayout;
+    private LinearLayout? _sendPinCard;
+    private TextView? _sendPinTitleText;
+    private EditText? _sendPinInput;
+
+    private readonly List<AndroidUri> _selectedSendUris = new();
+    private readonly Dictionary<string, BleBeaconData> _discoveredPeers = new(StringComparer.OrdinalIgnoreCase);
+    private string? _selfFingerprintPrefixHex;
+    private bool _isScanningPeers;
 
     private AvailableUpdate? _pendingUpdate;
     private bool _isUpdating;
@@ -180,6 +206,95 @@ public sealed class MainActivity : Activity
         receiverCard.AddView(_toggleButton);
         root.AddView(receiverCard, MarginBottom(Dp(12)));
 
+        // --- Outgoing Send PIN Card (shown when remote peer requests PIN) ---
+        _sendPinCard = CreateCard("#1E2012", "#F59E0B");
+        _sendPinCard.Visibility = ViewStates.Gone;
+        _sendPinTitleText = new TextView(this) { Text = "Введите PIN с получателя", TextSize = 13f };
+        _sendPinTitleText.SetTextColor(Color.ParseColor("#FCD34D"));
+        _sendPinTitleText.SetTypeface(null, TypefaceStyle.Bold);
+        _sendPinCard.AddView(_sendPinTitleText);
+
+        var sendPinRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        sendPinRow.SetGravity(GravityFlags.CenterVertical);
+        sendPinRow.SetPadding(0, Dp(8), 0, 0);
+
+        _sendPinInput = new EditText(this)
+        {
+            Hint = "6 цифр",
+            TextSize = 18f,
+            InputType = global::Android.Text.InputTypes.ClassNumber
+        };
+        _sendPinInput.SetTextColor(Color.ParseColor("#F1F5F9"));
+        _sendPinInput.SetHintTextColor(Color.ParseColor("#64748B"));
+        _sendPinInput.SetTypeface(Typeface.Monospace, TypefaceStyle.Bold);
+        _sendPinInput.Background = CreateRoundedDrawable("#0E121A", "#F59E0B", 8);
+        _sendPinInput.SetPadding(Dp(12), Dp(8), Dp(12), Dp(8));
+        sendPinRow.AddView(_sendPinInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(8) });
+
+        var confirmPinBtn = CreateStyledButton("Отправить", "#F59E0B", "#041019", null);
+        confirmPinBtn.Click += (_, _) =>
+        {
+            string? pin = _sendPinInput?.Text?.Trim();
+            if (_sendPinInput is not null) _sendPinInput.Text = string.Empty;
+            OperonSendService.SubmitPin(pin);
+        };
+        sendPinRow.AddView(confirmPinBtn);
+        _sendPinCard.AddView(sendPinRow);
+        root.AddView(_sendPinCard, MarginBottom(Dp(12)));
+
+        // --- Send Files Card (Android -> PC / Android) ---
+        var sendCard = CreateCard("#141A26", "#243044");
+        var sendTitle = new TextView(this) { Text = "Отправить файлы", TextSize = 13.5f };
+        sendTitle.SetTextColor(Color.ParseColor("#F1F5F9"));
+        sendTitle.SetTypeface(null, TypefaceStyle.Bold);
+        sendCard.AddView(sendTitle);
+
+        _sendFilesText = new TextView(this) { Text = "Файлы не выбраны (можно через «Поделиться»)", TextSize = 12f };
+        _sendFilesText.SetTextColor(Color.ParseColor("#94A3B8"));
+        _sendFilesText.SetPadding(0, Dp(4), 0, Dp(8));
+        sendCard.AddView(_sendFilesText);
+
+        var sendBtnRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        var pickFilesBtn = CreateStyledButton("Выбрать файлы", "#1E2636", "#F1F5F9", "#2D3748");
+        pickFilesBtn.Click += (_, _) => OpenFilePicker();
+        sendBtnRow.AddView(pickFilesBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(8) });
+
+        _scanPeersButton = CreateStyledButton("Найти устройства", "#16283D", "#38BDF8", "#1E3A5F");
+        _scanPeersButton.Click += async (_, _) => await ScanPeersAsync();
+        sendBtnRow.AddView(_scanPeersButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f));
+        sendCard.AddView(sendBtnRow, MarginBottom(Dp(8)));
+
+        _sendTurboCheckBox = new CheckBox(this)
+        {
+            Text = "Турбо-режим (Raw TCP в LAN)",
+            Checked = true,
+            TextSize = 12f
+        };
+        _sendTurboCheckBox.SetTextColor(Color.ParseColor("#CBD5E1"));
+        sendCard.AddView(_sendTurboCheckBox, MarginBottom(Dp(6)));
+
+        _sendStatusText = new TextView(this) { TextSize = 12f, Visibility = ViewStates.Gone };
+        _sendStatusText.SetTextColor(Color.ParseColor("#38BDF8"));
+        _sendStatusText.SetPadding(0, Dp(2), 0, Dp(4));
+        sendCard.AddView(_sendStatusText);
+
+        _sendProgressBar = new ProgressBar(this, null, global::Android.Resource.Attribute.ProgressBarStyleHorizontal)
+        {
+            Max = 100,
+            Progress = 0,
+            Visibility = ViewStates.Gone
+        };
+        sendCard.AddView(_sendProgressBar, MarginBottom(Dp(6)));
+
+        _sendCancelButton = CreateStyledButton("Отменить отправку", "#3B1824", "#FECDD3", "#F43F5E");
+        _sendCancelButton.Visibility = ViewStates.Gone;
+        _sendCancelButton.Click += (_, _) => OperonSendService.Cancel(this);
+        sendCard.AddView(_sendCancelButton, MarginBottom(Dp(8)));
+
+        _peersListLayout = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        sendCard.AddView(_peersListLayout);
+        root.AddView(sendCard, MarginBottom(Dp(12)));
+
         // --- Permissions Card ---
         var permCard = CreateCard("#141A26", "#243044");
         var permTitle = new TextView(this) { Text = "Разрешения (BLE и уведомления)", TextSize = 13.5f };
@@ -195,6 +310,62 @@ public sealed class MainActivity : Activity
         _permButton.Click += (_, _) => RequestMissingPermissions();
         permCard.AddView(_permButton);
         root.AddView(permCard, MarginBottom(Dp(12)));
+
+        // --- Save Directory Card ---
+        var dirCard = CreateCard("#141A26", "#243044");
+        var dirTitle = new TextView(this) { Text = "Папка сохранения", TextSize = 13.5f };
+        dirTitle.SetTextColor(Color.ParseColor("#F1F5F9"));
+        dirTitle.SetTypeface(null, TypefaceStyle.Bold);
+        dirCard.AddView(dirTitle);
+
+        _savePathStatusText = new TextView(this)
+        {
+            Text = $"Текущая: {SaveDirectorySettings.GetSaveRelativePath(this)}",
+            TextSize = 12f
+        };
+        _savePathStatusText.SetTextColor(Color.ParseColor("#94A3B8"));
+        _savePathStatusText.SetPadding(0, Dp(4), 0, Dp(8));
+        dirCard.AddView(_savePathStatusText);
+
+        var inputRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        inputRow.SetGravity(GravityFlags.CenterVertical);
+
+        _savePathInput = new EditText(this)
+        {
+            Text = SaveDirectorySettings.GetSaveRelativePath(this),
+            Hint = "Download/Operon",
+            TextSize = 13f
+        };
+        _savePathInput.SetSingleLine(true);
+        _savePathInput.SetTextColor(Color.ParseColor("#F1F5F9"));
+        _savePathInput.SetHintTextColor(Color.ParseColor("#64748B"));
+        _savePathInput.Background = CreateRoundedDrawable("#0E121A", "#2D3B53", 8);
+        _savePathInput.SetPadding(Dp(12), Dp(9), Dp(12), Dp(9));
+        var inputLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1f) { RightMargin = Dp(8) };
+        inputRow.AddView(_savePathInput, inputLp);
+
+        var saveDirBtn = CreateStyledButton("Сохранить", "#38BDF8", "#041019", null);
+        saveDirBtn.SetPadding(Dp(14), Dp(9), Dp(14), Dp(9));
+        saveDirBtn.Click += (_, _) => ApplySaveDirectory(_savePathInput.Text);
+        inputRow.AddView(saveDirBtn);
+        dirCard.AddView(inputRow, MarginBottom(Dp(8)));
+
+        var presetScroll = new HorizontalScrollView(this) { HorizontalScrollBarEnabled = false };
+        var presetRow = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        string[] presets = ["Download/Operon", "Download", "Movies/Operon", "Pictures/Operon", "Documents/Operon"];
+        foreach (string preset in presets)
+        {
+            var chip = CreateStyledButton(preset, "#1E2636", "#CBD5E1", "#2D3748");
+            chip.TextSize = 11f;
+            chip.SetPadding(Dp(10), Dp(5), Dp(10), Dp(5));
+            chip.SetMinimumHeight(0);
+            chip.Click += (_, _) => ApplySaveDirectory(preset);
+            var chipLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { RightMargin = Dp(6) };
+            presetRow.AddView(chip, chipLp);
+        }
+        presetScroll.AddView(presetRow);
+        dirCard.AddView(presetScroll);
+        root.AddView(dirCard, MarginBottom(Dp(12)));
 
         // --- Trusted PCs Card ---
         var trustedCard = CreateCard("#141A26", "#243044");
@@ -226,21 +397,64 @@ public sealed class MainActivity : Activity
         root.AddView(updateCard);
 
         SetContentView(scroll);
+        LoadSelfFingerprintPrefix();
+        ExtractSharedUris(Intent);
         RequestMissingPermissions();
         _ = CheckForUpdateAsync();
+        if (_selectedSendUris.Count > 0)
+            _ = ScanPeersAsync();
+    }
+
+    protected override void OnNewIntent(Intent? intent)
+    {
+        base.OnNewIntent(intent);
+        Intent = intent;
+        if (ExtractSharedUris(intent))
+        {
+            RefreshSendUi();
+            _ = ScanPeersAsync();
+        }
     }
 
     protected override void OnResume()
     {
         base.OnResume();
         OperonReceiveService.StateChanged += OnServiceStateChanged;
+        OperonSendService.StateChanged += OnServiceStateChanged;
         RefreshUi();
     }
 
     protected override void OnPause()
     {
         OperonReceiveService.StateChanged -= OnServiceStateChanged;
+        OperonSendService.StateChanged -= OnServiceStateChanged;
         base.OnPause();
+    }
+
+    protected override void OnActivityResult(int requestCode, Result resultCode, Intent? data)
+    {
+        base.OnActivityResult(requestCode, resultCode, data);
+        if (requestCode != RequestPickFilesCode || resultCode != Result.Ok || data is null)
+            return;
+
+        _selectedSendUris.Clear();
+        if (data.ClipData is { ItemCount: > 0 } clip)
+        {
+            for (int i = 0; i < clip.ItemCount; i++)
+            {
+                var uri = clip.GetItemAt(i)?.Uri;
+                if (uri is not null)
+                    _selectedSendUris.Add(uri);
+            }
+        }
+        else if (data.Data is not null)
+        {
+            _selectedSendUris.Add(data.Data);
+        }
+
+        RefreshSendUi();
+        if (_selectedSendUris.Count > 0 && _discoveredPeers.Count == 0)
+            _ = ScanPeersAsync();
     }
 
     public override void OnRequestPermissionsResult(int requestCode, string[] permissions, Permission[] grantResults)
@@ -303,6 +517,248 @@ public sealed class MainActivity : Activity
         }
 
         RefreshTrustedList();
+        RefreshSendUi();
+    }
+
+    private void LoadSelfFingerprintPrefix()
+    {
+        try
+        {
+            string appDir = FilesDir!.AbsolutePath;
+            string name = OperonReceiveService.GetFriendlyDeviceName(this);
+            using var id = DeviceIdentity.LoadOrCreate(System.IO.Path.Combine(appDir, "android.pfx"), name);
+            _selfFingerprintPrefixHex = Convert.ToHexString(id.GetFingerprintPrefix());
+        }
+        catch { }
+    }
+
+    private bool ExtractSharedUris(Intent? intent)
+    {
+        if (intent is null)
+            return false;
+
+        string? action = intent.Action;
+        if (action == Intent.ActionSend)
+        {
+            AndroidUri? uri = OperatingSystem.IsAndroidVersionAtLeast(33)
+                ? intent.GetParcelableExtra(Intent.ExtraStream, Java.Lang.Class.FromType(typeof(AndroidUri))) as AndroidUri
+                : GetLegacyParcelableUri(intent, Intent.ExtraStream);
+            if (uri is not null)
+            {
+                _selectedSendUris.Clear();
+                _selectedSendUris.Add(uri);
+                return true;
+            }
+        }
+        else if (action == Intent.ActionSendMultiple)
+        {
+            var list = GetSharedUriList(intent);
+            if (list.Count > 0)
+            {
+                _selectedSendUris.Clear();
+                _selectedSendUris.AddRange(list);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+#pragma warning disable CA1422
+    private static AndroidUri? GetLegacyParcelableUri(Intent intent, string key) =>
+        intent.GetParcelableExtra(key) as AndroidUri;
+
+    private static List<AndroidUri> GetSharedUriList(Intent intent)
+    {
+        var result = new List<AndroidUri>();
+        var list = intent.GetParcelableArrayListExtra(Intent.ExtraStream);
+        if (list is not null)
+        {
+            foreach (var item in list)
+            {
+                if (item is AndroidUri uri)
+                    result.Add(uri);
+            }
+        }
+        return result;
+    }
+#pragma warning restore CA1422
+
+    private void OpenFilePicker()
+    {
+        var intent = new Intent(Intent.ActionOpenDocument);
+        intent.AddCategory(Intent.CategoryOpenable);
+        intent.SetType("*/*");
+        intent.PutExtra(Intent.ExtraAllowMultiple, true);
+        intent.AddFlags(ActivityFlags.GrantReadUriPermission);
+        StartActivityForResult(intent, RequestPickFilesCode);
+    }
+
+    private async Task ScanPeersAsync()
+    {
+        if (_isScanningPeers)
+            return;
+
+        _isScanningPeers = true;
+        if (_scanPeersButton is not null)
+            _scanPeersButton.Text = "Поиск…";
+
+        try
+        {
+            // LAN UDP broadcast discovery
+            var lanTask = LanDiscoveryProtocol.ProbeLanAsync(TimeSpan.FromMilliseconds(1300));
+
+            // Optional BLE scan (Android 12+ requires BLUETOOTH_SCAN)
+            BluetoothLeScanner? scanner = null;
+            PeerBleScanCallback? callback = null;
+            bool canScanBle = !OperatingSystem.IsAndroidVersionAtLeast(31) ||
+                              CheckSelfPermission(Manifest.Permission.BluetoothScan) == Permission.Granted;
+            if (canScanBle)
+            {
+                try
+                {
+                    var btMgr = (BluetoothManager?)GetSystemService(BluetoothService);
+                    scanner = btMgr?.Adapter?.BluetoothLeScanner;
+                    if (scanner is not null)
+                    {
+                        callback = new PeerBleScanCallback(UpsertDiscoveredPeer);
+                        scanner.StartScan(callback);
+                    }
+                }
+                catch { }
+            }
+
+            var lanPeers = await lanTask.ConfigureAwait(false);
+            foreach (var peer in lanPeers)
+                UpsertDiscoveredPeer(peer);
+
+            if (scanner is not null && callback is not null)
+            {
+                try { scanner.StopScan(callback); } catch { }
+            }
+        }
+        finally
+        {
+            _isScanningPeers = false;
+            RunOnUiThread(() =>
+            {
+                if (_scanPeersButton is not null)
+                    _scanPeersButton.Text = "Найти устройства";
+                RefreshSendUi();
+            });
+        }
+    }
+
+    private void UpsertDiscoveredPeer(BleBeaconData beacon)
+    {
+        if (!string.IsNullOrEmpty(_selfFingerprintPrefixHex) &&
+            string.Equals(beacon.FingerprintHexPrefix, _selfFingerprintPrefixHex, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        lock (_discoveredPeers)
+            _discoveredPeers[beacon.FingerprintHexPrefix] = beacon;
+
+        RunOnUiThread(RefreshSendUi);
+    }
+
+    private void RefreshSendUi()
+    {
+        if (_sendFilesText is not null)
+        {
+            _sendFilesText.Text = _selectedSendUris.Count == 0
+                ? "Файлы не выбраны (или нажмите «Поделиться» в галерее)"
+                : $"Выбрано файлов: {_selectedSendUris.Count}. Нажмите на устройство ниже для отправки:";
+            _sendFilesText.SetTextColor(Color.ParseColor(_selectedSendUris.Count == 0 ? "#94A3B8" : "#10B981"));
+        }
+
+        if (_sendPinCard is not null && _sendPinTitleText is not null)
+        {
+            string? awaiting = OperonSendService.AwaitingPinForDevice;
+            _sendPinCard.Visibility = awaiting is null ? ViewStates.Gone : ViewStates.Visible;
+            if (awaiting is not null)
+                _sendPinTitleText.Text = $"Введите 6-значный PIN с «{awaiting}»";
+        }
+
+        bool isSending = OperonSendService.IsSending;
+        if (_sendStatusText is not null)
+        {
+            string text = !string.IsNullOrEmpty(OperonSendService.LastError)
+                ? $"Ошибка: {OperonSendService.LastError}"
+                : OperonSendService.StatusText;
+            _sendStatusText.Visibility = string.IsNullOrEmpty(text) ? ViewStates.Gone : ViewStates.Visible;
+            _sendStatusText.Text = text;
+            _sendStatusText.SetTextColor(Color.ParseColor(!string.IsNullOrEmpty(OperonSendService.LastError) ? "#FDA4AF" : "#38BDF8"));
+        }
+        if (_sendProgressBar is not null)
+        {
+            _sendProgressBar.Visibility = isSending ? ViewStates.Visible : ViewStates.Gone;
+            _sendProgressBar.Progress = Math.Clamp(OperonSendService.ProgressPercent, 0, 100);
+        }
+        if (_sendCancelButton is not null)
+            _sendCancelButton.Visibility = isSending ? ViewStates.Visible : ViewStates.Gone;
+
+        if (_peersListLayout is null)
+            return;
+
+        _peersListLayout.RemoveAllViews();
+        List<BleBeaconData> peers;
+        lock (_discoveredPeers)
+            peers = _discoveredPeers.Values.OrderBy(p => p.DeviceName, StringComparer.OrdinalIgnoreCase).ToList();
+
+        if (peers.Count == 0)
+        {
+            var hint = new TextView(this)
+            {
+                Text = "Пока нет найденных устройств. Включите приём на ПК или другом телефоне и нажмите «Найти устройства».",
+                TextSize = 11.5f
+            };
+            hint.SetTextColor(Color.ParseColor("#64748B"));
+            _peersListLayout.AddView(hint);
+            return;
+        }
+
+        foreach (var peer in peers)
+        {
+            string kind = peer.IsDesktop ? "ПК" : "Android";
+            var btn = CreateStyledButton(
+                $"{peer.DeviceName} ({kind} • {peer.IpAddress})",
+                "#0E121A",
+                "#F1F5F9",
+                "#2D3B53");
+            btn.TextSize = 12.5f;
+            btn.Gravity = GravityFlags.Start | GravityFlags.CenterVertical;
+            btn.Click += (_, _) =>
+            {
+                if (_selectedSendUris.Count == 0)
+                {
+                    OpenFilePicker();
+                    return;
+                }
+                if (OperonSendService.IsSending)
+                    return;
+
+                bool useTurbo = _sendTurboCheckBox?.Checked ?? true;
+                OperonSendService.StartSend(this, new OperonSendService.SendRequest(
+                    peer.IpAddress,
+                    peer.Port,
+                    peer.DeviceName,
+                    _selectedSendUris.ToList(),
+                    useTurbo));
+            };
+            _peersListLayout.AddView(btn, MarginBottom(Dp(6)));
+        }
+    }
+
+    private void ApplySaveDirectory(string? raw)
+    {
+        string saved = SaveDirectorySettings.SetSaveRelativePath(this, raw);
+        if (_savePathInput is not null)
+            _savePathInput.Text = saved;
+        if (_savePathStatusText is not null)
+        {
+            _savePathStatusText.Text = $"✓ Сохраняется в: {saved}";
+            _savePathStatusText.SetTextColor(Color.ParseColor("#10B981"));
+        }
     }
 
     private void RefreshTrustedList()
@@ -511,7 +967,8 @@ public sealed class MainActivity : Activity
         if (OperatingSystem.IsAndroidVersionAtLeast(31))
         {
             if (CheckSelfPermission(Manifest.Permission.BluetoothAdvertise) != Permission.Granted ||
-                CheckSelfPermission(Manifest.Permission.BluetoothConnect) != Permission.Granted)
+                CheckSelfPermission(Manifest.Permission.BluetoothConnect) != Permission.Granted ||
+                CheckSelfPermission(Manifest.Permission.BluetoothScan) != Permission.Granted)
                 return false;
         }
         if (OperatingSystem.IsAndroidVersionAtLeast(33))
@@ -531,6 +988,8 @@ public sealed class MainActivity : Activity
                 needed.Add(Manifest.Permission.BluetoothAdvertise);
             if (CheckSelfPermission(Manifest.Permission.BluetoothConnect) != Permission.Granted)
                 needed.Add(Manifest.Permission.BluetoothConnect);
+            if (CheckSelfPermission(Manifest.Permission.BluetoothScan) != Permission.Granted)
+                needed.Add(Manifest.Permission.BluetoothScan);
         }
         if (OperatingSystem.IsAndroidVersionAtLeast(33))
         {
@@ -622,6 +1081,30 @@ public sealed class MainActivity : Activity
 
             target.SetPadding(left, top, right, bottom);
             return insets;
+        }
+    }
+
+    private sealed class PeerBleScanCallback(Action<BleBeaconData> onBeacon) : ScanCallback
+    {
+        public override void OnScanResult(ScanCallbackType callbackType, ScanResult? result)
+        {
+            base.OnScanResult(callbackType, result);
+            try
+            {
+                var record = result?.ScanRecord;
+                if (record is null)
+                    return;
+
+                var uuid = ParcelUuid.FromString("0000FD9F-0000-1000-8000-00805F9B34FB");
+                byte[]? data = record.GetServiceData(uuid);
+                if (data is null || data.Length < BleBeaconData.ServiceDataPayloadLength)
+                    return;
+
+                string? name = record.DeviceName ?? result?.Device?.Name;
+                if (BleBeaconData.TryDecodeServiceData(data, name, out var beacon) && beacon is not null)
+                    onBeacon(beacon);
+            }
+            catch { }
         }
     }
 }

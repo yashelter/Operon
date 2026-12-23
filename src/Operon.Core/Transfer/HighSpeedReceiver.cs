@@ -300,7 +300,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             throw new InvalidDataException($"Expected TransferManifest, got {manType}.");
 
         var manifest = ProtocolFraming.DeserializeControl<TransferManifestDto>(manPayload);
-        using var session = new ActiveSession(tokenHex, manifest, _storage);
+        using var session = new ActiveSession(tokenHex, manifest, _storage, info => FileReceived?.Invoke(info));
 
         try
         {
@@ -324,7 +324,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             _ = Task.Run(() => ReportSessionProgressLoopAsync(session, progressCts.Token), CancellationToken.None);
 
             await session.WaitAllCompletedAsync(ct).ConfigureAwait(false);
-            session.FinalizeAllFiles(info => FileReceived?.Invoke(info));
+            session.FinalizeAllFiles();
 
             var result = new TransferResult(
                 manifest.Files.Count,
@@ -491,6 +491,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         public string TokenHex { get; }
         public TransferManifestDto Manifest { get; }
         private readonly IReceivedFileStorage _storage;
+        private readonly Action<ReceivedFileInfo> _onFileReceived;
         private readonly FileState[] _files;
         private readonly Stopwatch _sw = Stopwatch.StartNew();
         private readonly CancellationTokenSource _allCompletedCts = new();
@@ -507,11 +508,16 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         public TimeSpan Elapsed => _sw.Elapsed;
         public CancellationToken AllCompletedToken => _allCompletedCts.Token;
 
-        public ActiveSession(string tokenHex, TransferManifestDto manifest, IReceivedFileStorage storage)
+        public ActiveSession(
+            string tokenHex,
+            TransferManifestDto manifest,
+            IReceivedFileStorage storage,
+            Action<ReceivedFileInfo> onFileReceived)
         {
             TokenHex = tokenHex;
             Manifest = manifest;
             _storage = storage;
+            _onFileReceived = onFileReceived;
             _files = new FileState[manifest.Files.Count];
             _remainingFiles = manifest.Files.Count;
         }
@@ -524,8 +530,20 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
                 string sanitized = PathSanitizer.SanitizeRelativePath(entry.RelativePath);
                 var storageHandle = _storage.OpenForWrite(sanitized, entry.Size);
 
-                _files[i] = new FileState(sanitized, entry.Size, storageHandle, () =>
+                FileState? fileState = null;
+                fileState = new FileState(sanitized, entry.Size, storageHandle, () =>
                 {
+                    try
+                    {
+                        fileState!.Commit();
+                        _onFileReceived(new ReceivedFileInfo(fileState.RelativePath, fileState.DisplayPath, fileState.Size));
+                    }
+                    catch (Exception ex)
+                    {
+                        Fail(ex);
+                        return;
+                    }
+
                     if (Interlocked.Decrement(ref _remainingFiles) == 0)
                     {
                         _sw.Stop();
@@ -533,6 +551,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
                         _completionTcs.TrySetResult();
                     }
                 });
+                _files[i] = fileState;
             }
 
             if (_files.Length == 0)
@@ -556,13 +575,11 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             _completionTcs.TrySetException(ex);
         }
 
-        public void FinalizeAllFiles(Action<ReceivedFileInfo> onFileReceived)
+        public void FinalizeAllFiles()
         {
+            // Files are committed immediately upon completion; this guarantees nothing was missed.
             foreach (var f in _files)
-            {
                 f.Commit();
-                onFileReceived(new ReceivedFileInfo(f.RelativePath, f.DisplayPath, f.Size));
-            }
         }
 
         public void Dispose()

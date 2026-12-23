@@ -15,10 +15,12 @@ public sealed record DiscoveredDevice(
     ushort Port,
     bool PairingRequired,
     string DiscoverySource,
-    DateTimeOffset LastSeenUtc);
+    DateTimeOffset LastSeenUtc,
+    bool IsDesktop = false);
 
-public sealed class DeviceDiscoveryService : IDisposable
+public sealed class DeviceDiscoveryService(string? selfFingerprintPrefixHex = null) : IDisposable
 {
+    private readonly string? _selfPrefix = selfFingerprintPrefixHex;
     private readonly ConcurrentDictionary<string, DiscoveredDevice> _devices = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<ulong, string> _bleAddressNames = new();
     private readonly ConcurrentDictionary<ulong, byte> _bleLookupInFlight = new();
@@ -154,10 +156,14 @@ public sealed class DeviceDiscoveryService : IDisposable
 
     private void UpsertBeacon(BleBeaconData beacon, string source)
     {
+        if (!string.IsNullOrEmpty(_selfPrefix) &&
+            string.Equals(beacon.FingerprintHexPrefix, _selfPrefix, StringComparison.OrdinalIgnoreCase))
+            return;
+
         var now = DateTimeOffset.UtcNow;
         if (!_devices.ContainsKey(beacon.FingerprintHexPrefix))
             OperonLog.Info(
-                $"[discovery] found '{beacon.DeviceName}' {beacon.IpAddress}:{beacon.Port} via {source} fp={beacon.FingerprintHexPrefix}");
+                $"[discovery] found '{beacon.DeviceName}' ({beacon.Kind}) {beacon.IpAddress}:{beacon.Port} via {source} fp={beacon.FingerprintHexPrefix}");
 
         var entry = new DiscoveredDevice(
             beacon.FingerprintHexPrefix,
@@ -166,7 +172,8 @@ public sealed class DeviceDiscoveryService : IDisposable
             beacon.Port,
             beacon.Flags.HasFlag(BleBeaconFlags.PairingRequired),
             source,
-            now);
+            now,
+            beacon.IsDesktop);
 
         _devices.AddOrUpdate(beacon.FingerprintHexPrefix, entry, (_, prev) =>
         {
@@ -190,7 +197,9 @@ public sealed class DeviceDiscoveryService : IDisposable
     }
 
     private static bool IsFallbackName(string name) =>
-        string.IsNullOrWhiteSpace(name) || name.StartsWith("Android-", StringComparison.OrdinalIgnoreCase);
+        string.IsNullOrWhiteSpace(name) ||
+        name.StartsWith("Android-", StringComparison.OrdinalIgnoreCase) ||
+        name.StartsWith("PC-", StringComparison.OrdinalIgnoreCase);
 
     private void PruneStaleDevices()
     {

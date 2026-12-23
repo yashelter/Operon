@@ -12,7 +12,8 @@ public sealed record LanProbePacket(
     string IpAddress,
     ushort Port,
     string FingerprintPrefixHex,
-    bool PairingRequired);
+    bool PairingRequired,
+    bool IsDesktop = false);
 
 /// <summary>
 /// Lightweight UDP broadcast/multicast fallback so devices on the same LAN can still
@@ -36,7 +37,8 @@ public static class LanDiscoveryProtocol
             beacon.IpAddress.ToString(),
             beacon.Port,
             beacon.FingerprintHexPrefix,
-            beacon.Flags.HasFlag(BleBeaconFlags.PairingRequired));
+            beacon.Flags.HasFlag(BleBeaconFlags.PairingRequired),
+            beacon.Flags.HasFlag(BleBeaconFlags.IsDesktop));
         return JsonSerializer.SerializeToUtf8Bytes(packet);
     }
 
@@ -54,7 +56,9 @@ public static class LanDiscoveryProtocol
             if (prefix.Length < BleBeaconData.FingerprintPrefixLength)
                 return false;
 
-            var flags = packet.PairingRequired ? BleBeaconFlags.PairingRequired : BleBeaconFlags.None;
+            var flags = BleBeaconFlags.None;
+            if (packet.PairingRequired) flags |= BleBeaconFlags.PairingRequired;
+            if (packet.IsDesktop) flags |= BleBeaconFlags.IsDesktop;
             beacon = new BleBeaconData(BleBeaconData.CurrentVersion, flags, ip, packet.Port, prefix, packet.DeviceName);
             return true;
         }
@@ -152,4 +156,74 @@ public static class LanDiscoveryProtocol
         catch { }
         return list;
     }
+}
+
+/// <summary>
+/// Shared UDP probe responder used by both Android and Desktop receivers so any peer
+/// on the LAN can discover them via <see cref="LanDiscoveryProtocol.ProbeLanAsync"/>.
+/// </summary>
+public sealed class LanProbeResponder(Func<BleBeaconData> beaconProvider) : IDisposable
+{
+    private UdpClient? _udp;
+    private CancellationTokenSource? _cts;
+    private Task? _loopTask;
+
+    public bool IsRunning => _udp is not null;
+
+    public void Start(int port = BleBeaconData.LanProbePort)
+    {
+        if (_udp is not null)
+            return;
+
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        socket.Bind(new IPEndPoint(IPAddress.Any, port));
+
+        _udp = new UdpClient { Client = socket };
+        _cts = new CancellationTokenSource();
+        var token = _cts.Token;
+        _loopTask = Task.Run(() => RunLoopAsync(_udp, token), token);
+    }
+
+    private async Task RunLoopAsync(UdpClient udp, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var recv = await udp.ReceiveAsync(ct).ConfigureAwait(false);
+                if (!LanDiscoveryProtocol.IsProbeRequest(recv.Buffer))
+                    continue;
+
+                var beacon = beaconProvider();
+                byte[] resp = LanDiscoveryProtocol.BuildProbeResponse(beacon);
+                await udp.SendAsync(resp, resp.Length, recv.RemoteEndPoint).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch
+            {
+                // Ignore transient UDP socket errors.
+            }
+        }
+    }
+
+    public void Stop()
+    {
+        try { _cts?.Cancel(); } catch { }
+        try { _udp?.Close(); } catch { }
+        try { _udp?.Dispose(); } catch { }
+        _udp = null;
+        _cts?.Dispose();
+        _cts = null;
+        _loopTask = null;
+    }
+
+    public void Dispose() => Stop();
 }

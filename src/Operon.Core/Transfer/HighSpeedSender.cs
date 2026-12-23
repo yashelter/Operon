@@ -80,10 +80,36 @@ public sealed class HighSpeedSender
         return session.ServerDeviceName;
     }
 
-    public async Task<TransferResult> SendAsync(
+    public Task<TransferResult> SendAsync(
         IPAddress targetIp,
         ushort targetPort,
         IReadOnlyList<TransferInputFile> files,
+        Func<string, CancellationToken, Task<string?>> requestPinAsync,
+        IProgress<TransferProgressSnapshot>? progress = null,
+        int streamCount = DefaultStreamCount,
+        int chunkSize = DefaultChunkSize,
+        CancellationToken cancellationToken = default,
+        IProgress<string>? status = null,
+        bool usePlainDataStreams = false)
+    {
+        IOutgoingFileSource[] sources = files.Select(f => (IOutgoingFileSource)new LocalPathFileSource(f)).ToArray();
+        return SendAsync(
+            targetIp,
+            targetPort,
+            sources,
+            requestPinAsync,
+            progress,
+            streamCount,
+            chunkSize,
+            cancellationToken,
+            status,
+            usePlainDataStreams);
+    }
+
+    public async Task<TransferResult> SendAsync(
+        IPAddress targetIp,
+        ushort targetPort,
+        IReadOnlyList<IOutgoingFileSource> files,
         Func<string, CancellationToken, Task<string?>> requestPinAsync,
         IProgress<TransferProgressSnapshot>? progress = null,
         int streamCount = DefaultStreamCount,
@@ -147,7 +173,7 @@ public sealed class HighSpeedSender
             for (int fileId = 0; fileId < files.Count; fileId++)
             {
                 var f = files[fileId];
-                handles[fileId] = File.OpenHandle(f.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.RandomAccess);
+                handles[fileId] = f.OpenReadHandle();
 
                 if (f.Size == 0)
                 {

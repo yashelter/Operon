@@ -41,6 +41,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "firewall"; Description: "Добавить правило Брандмауэра Windows для приёма файлов в частной сети"; GroupDescription: "Сеть:"; Flags: unchecked
 
 [Files]
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -51,4 +52,6 @@ Name: "{userprograms}\Operon"; Filename: "{app}\Operon.exe"; IconFilename: "{app
 Name: "{autodesktop}\Operon"; Filename: "{app}\Operon.exe"; IconFilename: "{app}\Operon.exe"; Tasks: desktopicon
 
 [Run]
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""Operon"""; Flags: runhidden; Tasks: firewall
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Operon"" dir=in action=allow program=""{app}\Operon.exe"" enable=yes profile=private"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\Operon.exe"; Description: "{cm:LaunchProgram,Operon}"; Flags: nowait postinstall

@@ -51,7 +51,7 @@ public sealed class OperonReceiveService : Service
     private HighSpeedReceiver? _receiver;
     private BluetoothLeAdvertiser? _bleAdvertiser;
     private BleAdvertiseCallback? _bleCallback;
-    private UdpClient? _lanProbeUdp;
+    private LanProbeResponder? _lanProbeResponder;
     private CancellationTokenSource? _serviceCts;
     private System.Threading.Timer? _idleTimer;
 
@@ -189,8 +189,9 @@ public sealed class OperonReceiveService : Service
         IsRunning = true;
         LastStatusText = wifiIp is not null ? $"{wifiIp}:{ActivePort}" : $"Нет Wi-Fi (:{ActivePort})";
 
+        string saveDir = SaveDirectorySettings.GetSaveRelativePath(this);
         string statusSub = wifiIp is not null
-            ? $"LAN {wifiIp}:{ActivePort} • автовыкл 10 мин"
+            ? $"LAN {wifiIp}:{ActivePort} • {saveDir}"
             : $"Wi-Fi не найден (:{ActivePort}) • включите Wi-Fi";
         var notif = BuildStatusNotification("Ожидание отправки с ПК", statusSub);
         if (OperatingSystem.IsAndroidVersionAtLeast(29))
@@ -304,10 +305,11 @@ public sealed class OperonReceiveService : Service
             double mb = result.TotalBytes / (1024.0 * 1024.0);
             double avg = result.AverageBytesPerSecond / (1024.0 * 1024.0);
 
+            string saveDir = SaveDirectorySettings.GetSaveRelativePath(this);
             var doneNotif = new Notification.Builder(this, ChannelStatusId)
                 .SetSmallIcon(Resource.Drawable.ic_operon_tile)
                 .SetContentTitle($"Получено {result.FilesTransferred} файл(ов) ({mb:F1} MB)")
-                .SetContentText($"Скорость {avg:F1} MB/s → Download/Operon")
+                .SetContentText($"Скорость {avg:F1} MB/s → {saveDir}")
                 .SetAutoCancel(true)
                 .Build();
             nm.Notify(NotificationResultId, doneNotif);
@@ -388,33 +390,18 @@ public sealed class OperonReceiveService : Service
     {
         try
         {
-            _lanProbeUdp = new UdpClient(BleBeaconData.LanProbePort) { EnableBroadcast = true };
-            var token = _serviceCts!.Token;
-            _ = Task.Run(async () =>
+            _lanProbeResponder = new LanProbeResponder(() =>
             {
-                while (!token.IsCancellationRequested && _lanProbeUdp is not null)
-                {
-                    try
-                    {
-                        var recv = await _lanProbeUdp.ReceiveAsync(token).ConfigureAwait(false);
-                        if (!LanDiscoveryProtocol.IsProbeRequest(recv.Buffer) || _identity is null)
-                            continue;
-
-                        var flags = _trustStore?.GetAll().Count == 0 ? BleBeaconFlags.PairingRequired : BleBeaconFlags.None;
-                        var beacon = new BleBeaconData(
-                            BleBeaconData.CurrentVersion,
-                            flags,
-                            ip,
-                            port,
-                            _identity.GetFingerprintPrefix(),
-                            deviceName);
-                        byte[] resp = LanDiscoveryProtocol.BuildProbeResponse(beacon);
-                        await _lanProbeUdp.SendAsync(resp, resp.Length, recv.RemoteEndPoint).ConfigureAwait(false);
-                    }
-                    catch (System.OperationCanceledException) { break; }
-                    catch { }
-                }
-            }, token);
+                var flags = _trustStore?.GetAll().Count == 0 ? BleBeaconFlags.PairingRequired : BleBeaconFlags.None;
+                return new BleBeaconData(
+                    BleBeaconData.CurrentVersion,
+                    flags,
+                    ip,
+                    port,
+                    _identity?.GetFingerprintPrefix() ?? new byte[BleBeaconData.FingerprintPrefixLength],
+                    deviceName);
+            });
+            _lanProbeResponder.Start(BleBeaconData.LanProbePort);
         }
         catch (Exception ex)
         {
@@ -638,8 +625,8 @@ public sealed class OperonReceiveService : Service
         }
         catch { }
 
-        _lanProbeUdp?.Dispose();
-        _lanProbeUdp = null;
+        _lanProbeResponder?.Dispose();
+        _lanProbeResponder = null;
 
         if (_receiver is not null)
         {

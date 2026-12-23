@@ -10,8 +10,64 @@ using Uri = global::Android.Net.Uri;
 
 namespace Operon.Android.Services;
 
+public static class SaveDirectorySettings
+{
+    private const string PrefsName = "operon_prefs";
+    private const string KeySavePath = "save_relative_path";
+    public const string DefaultPath = "Download/Operon";
+
+    private static readonly string[] AllowedRoots =
+    [
+        "Download", "Documents", "Movies", "Pictures", "DCIM", "Music"
+    ];
+
+    public static string GetSaveRelativePath(Context context)
+    {
+        var prefs = context.GetSharedPreferences(PrefsName, FileCreationMode.Private);
+        string? raw = prefs?.GetString(KeySavePath, DefaultPath);
+        return Normalize(raw);
+    }
+
+    public static string SetSaveRelativePath(Context context, string? rawPath)
+    {
+        string normalized = Normalize(rawPath);
+        var prefs = context.GetSharedPreferences(PrefsName, FileCreationMode.Private);
+        prefs?.Edit()?.PutString(KeySavePath, normalized)?.Apply();
+        return normalized;
+    }
+
+    public static string Normalize(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return DefaultPath;
+
+        string cleaned = rawPath.Replace('\\', '/').Trim().Trim('/');
+        if (string.IsNullOrEmpty(cleaned))
+            return DefaultPath;
+
+        var segments = cleaned
+            .Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Where(s => s is not "." and not "..")
+            .Select(PathSanitizer.SanitizeSegment)
+            .ToArray();
+
+        if (segments.Length == 0)
+            return DefaultPath;
+
+        string? matchedRoot = AllowedRoots.FirstOrDefault(r => string.Equals(r, segments[0], StringComparison.OrdinalIgnoreCase));
+        if (matchedRoot is not null)
+        {
+            segments[0] = matchedRoot;
+            return string.Join('/', segments);
+        }
+
+        // If the user typed just a folder name (e.g. "Series"), place it under Download/.
+        return "Download/" + string.Join('/', segments);
+    }
+}
+
 /// <summary>
-/// Writes incoming chunks directly into Android MediaStore.Downloads (Download/Operon/...)
+/// Writes incoming chunks directly into Android MediaStore (user-configured folder, default Download/Operon)
 /// via a detached ParcelFileDescriptor wrapped in SafeFileHandle.
 /// Zero post-transfer copy and zero double disk space even for 40+ GB files.
 /// </summary>
@@ -19,24 +75,26 @@ public sealed class MediaStoreFileStorage(Context context) : IReceivedFileStorag
 {
     public IReceivedFileHandle OpenForWrite(string sanitizedRelativePath, long expectedSize)
     {
-        if (OperatingSystem.IsAndroidVersionAtLeast(29))
-            return OpenMediaStoreDirect(sanitizedRelativePath, expectedSize);
+        string baseRelativePath = SaveDirectorySettings.GetSaveRelativePath(context);
 
-        string downloads = Environment.GetExternalStoragePublicDirectory(Environment.DirectoryDownloads)?.AbsolutePath
-                           ?? context.GetExternalFilesDir(Environment.DirectoryDownloads)?.AbsolutePath
-                           ?? context.FilesDir!.AbsolutePath;
-        var legacyStorage = new DirectoryFileStorage(System.IO.Path.Combine(downloads, "Operon"));
+        if (OperatingSystem.IsAndroidVersionAtLeast(29))
+            return OpenMediaStoreDirect(baseRelativePath, sanitizedRelativePath, expectedSize);
+
+        string publicRoot = Environment.ExternalStorageDirectory?.AbsolutePath
+                            ?? context.GetExternalFilesDir(Environment.DirectoryDownloads)?.AbsolutePath
+                            ?? context.FilesDir!.AbsolutePath;
+        var legacyStorage = new DirectoryFileStorage(System.IO.Path.Combine([publicRoot, .. baseRelativePath.Split('/')]));
         var inner = legacyStorage.OpenForWrite(sanitizedRelativePath, expectedSize);
         return new LegacyScanningHandle(context, inner);
     }
 
-    private IReceivedFileHandle OpenMediaStoreDirect(string sanitizedRelativePath, long expectedSize)
+    private IReceivedFileHandle OpenMediaStoreDirect(string baseRelativePath, string sanitizedRelativePath, long expectedSize)
     {
         string relDir = System.IO.Path.GetDirectoryName(sanitizedRelativePath)?.Replace('\\', '/').Trim('/') ?? string.Empty;
         string fileName = System.IO.Path.GetFileName(sanitizedRelativePath);
         string relativePath = string.IsNullOrEmpty(relDir)
-            ? $"{Environment.DirectoryDownloads}/Operon"
-            : $"{Environment.DirectoryDownloads}/Operon/{relDir}";
+            ? baseRelativePath
+            : $"{baseRelativePath}/{relDir}";
 
         var resolver = context.ContentResolver
                        ?? throw new IOException("Android ContentResolver is unavailable.");
@@ -49,12 +107,13 @@ public sealed class MediaStoreFileStorage(Context context) : IReceivedFileStorag
             values.Put(MediaStore.IMediaColumns.IsPending, 1);
         }
 
-        Uri contentUri = OperatingSystem.IsAndroidVersionAtLeast(29)
+        Uri contentUri = baseRelativePath.StartsWith("Download", StringComparison.OrdinalIgnoreCase) &&
+                         OperatingSystem.IsAndroidVersionAtLeast(29)
             ? MediaStore.Downloads.ExternalContentUri!
-            : throw new PlatformNotSupportedException();
+            : MediaStore.Files.GetContentUri("external")!;
 
         Uri uri = resolver.Insert(contentUri, values)
-                  ?? throw new IOException($"Failed to create MediaStore entry for {sanitizedRelativePath}.");
+                  ?? throw new IOException($"Failed to create MediaStore entry for {relativePath}/{fileName}.");
 
         try
         {
