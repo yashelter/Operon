@@ -200,42 +200,122 @@ public sealed class HighSpeedSender
             for (int i = 0; i < effectiveStreams; i++)
                 laneStates[i] = new LaneState(i + 1);
 
-            using var telemetryCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var controlCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var telemetryCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
             Task? telemetryTask = progress is null ? null : RunTelemetryLoopAsync(
                 progress, totalBytes, files.Count, () => Volatile.Read(ref totalSentBytes),
                 () => Volatile.Read(ref completedFiles), laneStates, stopwatch, telemetryCts.Token);
 
-            // 6. Launch parallel TCP+TLS Data streams
+            // Listen concurrently on the control channel so a receiver TransferCancel aborts workers immediately.
+            // Keep controlCts independent of sessionCts so a worker socket error can still read the real cancel reason.
+            string? receiverCancelReason = null;
+            bool receiverCompleted = false;
+            Exception? controlError = null;
+            var controlWatcherTask = Task.Run(async () =>
+            {
+                try
+                {
+                    var (doneType, donePayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, controlCts.Token).ConfigureAwait(false);
+                    if (doneType == ControlMessageType.TransferCancel)
+                    {
+                        var cancel = ProtocolFraming.DeserializeControl<TransferCancelDto>(donePayload);
+                        Volatile.Write(ref receiverCancelReason, cancel.Reason);
+                        sessionCts.Cancel();
+                    }
+                    else if (doneType == ControlMessageType.TransferComplete)
+                    {
+                        receiverCompleted = true;
+                    }
+                    else
+                    {
+                        controlError = new InvalidDataException($"Expected TransferComplete, got {doneType}.");
+                        sessionCts.Cancel();
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected when user cancels or cleanup runs.
+                }
+                catch (Exception ex)
+                {
+                    controlError = ex;
+                    sessionCts.Cancel();
+                }
+            }, CancellationToken.None);
+
+            // 6. Launch parallel TCP/TLS Data streams
             var workers = new Task[effectiveStreams];
             for (int s = 0; s < effectiveStreams; s++)
             {
                 byte streamIndex = (byte)(s + 1);
                 var laneState = laneStates[s];
-                workers[s] = RunDataWorkerAsync(
+                workers[s] = RunDataWorkerGuardedAsync(
                     targetIp, targetPort, sessionToken, streamIndex, peerCertFingerprint, chunkSize, usePlainDataStreams,
                     workChannel.Reader, handles, remainingChunksPerFile,
                     laneState,
                     bytesDelta => Interlocked.Add(ref totalSentBytes, bytesDelta),
                     () => Interlocked.Increment(ref completedFiles),
-                    cancellationToken);
+                    sessionCts);
             }
 
-            await Task.WhenAll(workers).ConfigureAwait(false);
-            telemetryCts.Cancel();
-            if (telemetryTask is not null)
+            try
             {
-                try { await telemetryTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
+                await Task.WhenAll(workers).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Give the control channel a brief moment to deliver the receiver's TransferCancel reason.
+                if (!cancellationToken.IsCancellationRequested && Volatile.Read(ref receiverCancelReason) is null && !controlWatcherTask.IsCompleted)
+                {
+                    try { await controlWatcherTask.WaitAsync(TimeSpan.FromMilliseconds(750), cancellationToken).ConfigureAwait(false); }
+                    catch { }
+                }
+                controlCts.Cancel();
+
+                // If receiver sent an explicit cancel reason, surface that exact message instead of a generic socket abort.
+                if (Volatile.Read(ref receiverCancelReason) is { } reasonFromReceiver)
+                    throw new IOException(reasonFromReceiver);
+                if (controlError is not null && !cancellationToken.IsCancellationRequested)
+                    throw controlError;
+                throw;
+            }
+            finally
+            {
+                telemetryCts.Cancel();
+                if (telemetryTask is not null)
+                {
+                    try { await telemetryTask.ConfigureAwait(false); } catch (OperationCanceledException) { }
+                }
             }
 
-            // 7. Wait for TransferComplete confirmation from receiver
-            var (doneType, donePayload) = await ProtocolFraming.ReadControlMessageAsync(controlSsl, cancellationToken).ConfigureAwait(false);
-            if (doneType == ControlMessageType.TransferCancel)
+            if (Volatile.Read(ref receiverCancelReason) is { } cancelMsg)
+                throw new IOException(cancelMsg);
+            if (controlError is not null)
+                throw controlError;
+
+            // 7. Wait for TransferComplete confirmation from receiver (bounded so a dead receiver never hangs the sender).
+            if (!receiverCompleted)
             {
-                var cancel = ProtocolFraming.DeserializeControl<TransferCancelDto>(donePayload);
-                throw new IOException($"Transfer cancelled by receiver: {cancel.Reason}");
+                try
+                {
+                    await controlWatcherTask.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    controlCts.Cancel();
+                    sessionCts.Cancel();
+                    throw new TimeoutException("Получатель не подтвердил завершение передачи (возможно, соединение оборвалось).");
+                }
             }
-            if (doneType != ControlMessageType.TransferComplete)
-                throw new InvalidDataException($"Expected TransferComplete, got {doneType}.");
+            controlCts.Cancel();
+
+            if (Volatile.Read(ref receiverCancelReason) is { } lateCancelMsg)
+                throw new IOException(lateCancelMsg);
+            if (controlError is not null)
+                throw controlError;
+            if (!receiverCompleted)
+                throw new IOException("Передача прервана получателем.");
 
             stopwatch.Stop();
             double finalSec = stopwatch.Elapsed.TotalSeconds;
@@ -260,6 +340,37 @@ public sealed class HighSpeedSender
         }
     }
 
+    private async Task RunDataWorkerGuardedAsync(
+        IPAddress targetIp,
+        ushort targetPort,
+        byte[] sessionToken,
+        byte streamIndex,
+        string expectedServerFingerprint,
+        int maxChunkSize,
+        bool usePlainDataStreams,
+        ChannelReader<ChunkWorkItem> reader,
+        SafeFileHandle[] handles,
+        int[] remainingChunksPerFile,
+        LaneState laneState,
+        Action<long> addSentBytes,
+        Action onFileFinished,
+        CancellationTokenSource sessionCts)
+    {
+        try
+        {
+            await RunDataWorkerAsync(
+                targetIp, targetPort, sessionToken, streamIndex, expectedServerFingerprint, maxChunkSize,
+                usePlainDataStreams, reader, handles, remainingChunksPerFile, laneState, addSentBytes,
+                onFileFinished, sessionCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Abort sibling streams immediately instead of waiting on them to hang or finish.
+            sessionCts.Cancel();
+            throw;
+        }
+    }
+
     private async Task RunDataWorkerAsync(
         IPAddress targetIp,
         ushort targetPort,
@@ -277,6 +388,7 @@ public sealed class HighSpeedSender
         CancellationToken ct)
     {
         var socket = CreateTunedSocket();
+        using var cancelReg = ct.Register(() => { try { socket.Dispose(); } catch { } });
         await ConnectWithTimeoutAsync(socket, targetIp, targetPort, ConnectTimeout, ct).ConfigureAwait(false);
         await using var netStream = new NetworkStream(socket, ownsSocket: true);
 
@@ -372,7 +484,19 @@ public sealed class HighSpeedSender
             await dataStream.FlushAsync(ct).ConfigureAwait(false);
 
             // Wait for graceful server EOF (drains TLS 1.3 tickets on SslStream or FIN on Raw TCP) to avoid Winsock RST.
-            while (await dataStream.ReadAsync(bufA.AsMemory(0, 16), ct).ConfigureAwait(false) > 0) { }
+            // Bounded with a short timeout so a half-open or crashed receiver cannot hang the sender.
+            using (var eofCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                eofCts.CancelAfter(TimeSpan.FromSeconds(5));
+                try
+                {
+                    while (await dataStream.ReadAsync(bufA.AsMemory(0, 16), eofCts.Token).ConfigureAwait(false) > 0) { }
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // Timed out draining EOF; proceed to close cleanly.
+                }
+            }
 
             if (ssl is not null)
                 await ssl.ShutdownAsync().ConfigureAwait(false);

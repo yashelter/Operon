@@ -327,6 +327,140 @@ public sealed class EndToEndTransferTests : IDisposable
         Assert.Equal(data, await File.ReadAllBytesAsync(Path.Combine(dstDir, "from_phone.bin")));
     }
 
+    [Fact]
+    public async Task LowFreeSpace_PreFlightRejectsBeforeSending_AndReflectsPreviousFileUsage()
+    {
+        string srcDir = Path.Combine(_root, "space_src");
+        string dstDir = Path.Combine(_root, "space_dst");
+        Directory.CreateDirectory(srcDir);
+
+        byte[] data1 = RandomNumberGenerator.GetBytes(300 * 1024);
+        byte[] data2 = RandomNumberGenerator.GetBytes(300 * 1024);
+        string file1 = Path.Combine(srcDir, "first.bin");
+        string file2 = Path.Combine(srcDir, "second.bin");
+        await File.WriteAllBytesAsync(file1, data1);
+        await File.WriteAllBytesAsync(file2, data2);
+
+        // Enough for first.bin (300 KB), NOT enough for second.bin after first.bin consumes space.
+        var limitedStorage = new SimulatedQuotaStorage(new DirectoryFileStorage(dstDir), initialFreeBytes: 450 * 1024);
+
+        using var serverId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "s_server.pfx"), "Pixel");
+        using var clientId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "s_client.pfx"), "WinPC");
+
+        var serverTrust = new FileTrustStore(Path.Combine(_root, "s_server_trust.json"));
+        var clientTrust = new FileTrustStore(Path.Combine(_root, "s_client_trust.json"));
+        serverTrust.Trust(clientId.Fingerprint, "WinPC");
+
+        await using var receiver = new HighSpeedReceiver(serverId, serverTrust, "Pixel", limitedStorage);
+        receiver.Start(IPAddress.Loopback, port: 0);
+
+        var sender = new HighSpeedSender(clientId, clientTrust, "WinPC");
+
+        // File 1 fits -> succeeds and consumes 300 KB from simulated quota.
+        var res1 = await sender.SendAsync(
+            IPAddress.Loopback,
+            receiver.ListeningPort,
+            [new TransferInputFile(file1, "first.bin", data1.Length)],
+            (_, _) => Task.FromResult<string?>(null),
+            streamCount: 2,
+            chunkSize: 128 * 1024,
+            usePlainDataStreams: true);
+        Assert.Equal(1, res1.FilesTransferred);
+
+        // File 2 no longer fits -> rejected immediately with InsufficientStorage message.
+        var ex = await Assert.ThrowsAsync<IOException>(() => sender.SendAsync(
+            IPAddress.Loopback,
+            receiver.ListeningPort,
+            [new TransferInputFile(file2, "second.bin", data2.Length)],
+            (_, _) => Task.FromResult<string?>(null),
+            streamCount: 2,
+            chunkSize: 128 * 1024,
+            usePlainDataStreams: true));
+        Assert.Contains("Недостаточно места", ex.Message);
+    }
+
+    [Fact]
+    public async Task ReceiverCommitFailureMidTransfer_CancelsSenderImmediatelyWithoutHanging()
+    {
+        string srcDir = Path.Combine(_root, "fail_src");
+        string dstDir = Path.Combine(_root, "fail_dst");
+        Directory.CreateDirectory(srcDir);
+
+        byte[] data = RandomNumberGenerator.GetBytes(2 * 1024 * 1024);
+        string file = Path.Combine(srcDir, "boom.bin");
+        await File.WriteAllBytesAsync(file, data);
+
+        var failingStorage = new FailingCommitStorage(new DirectoryFileStorage(dstDir));
+
+        using var serverId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "f_server.pfx"), "Pixel");
+        using var clientId = DeviceIdentity.LoadOrCreate(Path.Combine(_root, "f_client.pfx"), "WinPC");
+
+        var serverTrust = new FileTrustStore(Path.Combine(_root, "f_server_trust.json"));
+        var clientTrust = new FileTrustStore(Path.Combine(_root, "f_client_trust.json"));
+        serverTrust.Trust(clientId.Fingerprint, "WinPC");
+
+        await using var receiver = new HighSpeedReceiver(serverId, serverTrust, "Pixel", failingStorage);
+        receiver.Start(IPAddress.Loopback, port: 0);
+
+        var sender = new HighSpeedSender(clientId, clientTrust, "WinPC");
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ex = await Assert.ThrowsAsync<IOException>(() => sender.SendAsync(
+            IPAddress.Loopback,
+            receiver.ListeningPort,
+            [new TransferInputFile(file, "boom.bin", data.Length)],
+            (_, _) => Task.FromResult<string?>(null),
+            streamCount: 2,
+            chunkSize: 512 * 1024,
+            cancellationToken: cts.Token,
+            usePlainDataStreams: true));
+
+        Assert.Contains("Недостаточно места", ex.Message);
+    }
+
+    private sealed class SimulatedQuotaStorage(IReceivedFileStorage inner, long initialFreeBytes) : IReceivedFileStorage
+    {
+        private long _freeBytes = initialFreeBytes;
+
+        public long? GetAvailableFreeSpaceBytes() => Interlocked.Read(ref _freeBytes);
+
+        public IReceivedFileHandle OpenForWrite(string sanitizedRelativePath, long expectedSize)
+        {
+            var handle = inner.OpenForWrite(sanitizedRelativePath, expectedSize);
+            return new QuotaHandle(handle, expectedSize, this);
+        }
+
+        private sealed class QuotaHandle(IReceivedFileHandle inner, long expectedSize, SimulatedQuotaStorage owner) : IReceivedFileHandle
+        {
+            public string RelativePath => inner.RelativePath;
+            public string DisplayPath => inner.DisplayPath;
+            public Microsoft.Win32.SafeHandles.SafeFileHandle Handle => inner.Handle;
+            public void Commit()
+            {
+                inner.Commit();
+                Interlocked.Add(ref owner._freeBytes, -expectedSize);
+            }
+            public void Abort() => inner.Abort();
+            public void Dispose() => inner.Dispose();
+        }
+    }
+
+    private sealed class FailingCommitStorage(IReceivedFileStorage inner) : IReceivedFileStorage
+    {
+        public IReceivedFileHandle OpenForWrite(string sanitizedRelativePath, long expectedSize)
+            => new FailingHandle(inner.OpenForWrite(sanitizedRelativePath, expectedSize));
+
+        private sealed class FailingHandle(IReceivedFileHandle inner) : IReceivedFileHandle
+        {
+            public string RelativePath => inner.RelativePath;
+            public string DisplayPath => inner.DisplayPath;
+            public Microsoft.Win32.SafeHandles.SafeFileHandle Handle => inner.Handle;
+            public void Commit() => throw new InsufficientStorageException("Недостаточно места на получателе (disk full).");
+            public void Abort() => inner.Abort();
+            public void Dispose() => inner.Dispose();
+        }
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_root, recursive: true); } catch { }

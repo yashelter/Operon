@@ -641,6 +641,8 @@ public partial class MainWindow : Window
             return;
 
         _isQueueProcessing = true;
+        AbortButton.Content = "Остановить";
+        AbortButton.IsEnabled = true;
         AbortButton.Visibility = Visibility.Visible;
         BackFromQueueButton.Visibility = Visibility.Collapsed;
 
@@ -713,7 +715,9 @@ public partial class MainWindow : Window
                 catch (Exception ex)
                 {
                     OperonLog.Error($"queue item failed: {next.FileName}", ex);
-                    next.SetFailed(OperonLog.Describe(ex));
+                    string desc = OperonLog.Describe(ex);
+                    next.SetFailed(desc);
+                    OverallTitleText.Text = desc;
                     ShowOnlyView(ViewTelemetry);
                 }
                 finally
@@ -887,6 +891,8 @@ public partial class MainWindow : Window
 
     private void AbortTransfer_Click(object sender, RoutedEventArgs e)
     {
+        AbortButton.IsEnabled = false;
+        AbortButton.Content = "Отмена…";
         _transferCts?.Cancel();
     }
 
@@ -1035,7 +1041,9 @@ public partial class MainWindow : Window
         {
             _state = QueueItemState.Failed;
             _errorMessage = error;
-            _statusText = "✕ Ошибка";
+            _statusText = error.Contains("Недостаточно места", StringComparison.OrdinalIgnoreCase)
+                ? "✕ Нет места"
+                : "✕ Ошибка";
             NotifyAll();
         }
 

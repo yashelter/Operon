@@ -300,6 +300,23 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
             throw new InvalidDataException($"Expected TransferManifest, got {manType}.");
 
         var manifest = ProtocolFraming.DeserializeControl<TransferManifestDto>(manPayload);
+
+        // Pre-flight free space check so the sender gets an immediate, clear error before sending bytes.
+        long? availableFree = _storage.GetAvailableFreeSpaceBytes();
+        if (availableFree is long availBytes && manifest.TotalBytes > 0)
+        {
+            long safetyMargin = manifest.TotalBytes > 1024L * 1024L ? 16L * 1024L * 1024L : 0L;
+            if (availBytes < manifest.TotalBytes + safetyMargin)
+            {
+                string msg = $"Недостаточно места на получателе: нужно {InsufficientStorageException.FormatBytes(manifest.TotalBytes)}, " +
+                             $"свободно {InsufficientStorageException.FormatBytes(availBytes)}.";
+                OperonLog.Info($"[recv] rejecting manifest (low space): {msg}");
+                await ProtocolFraming.WriteControlMessageAsync(
+                    ssl, ControlMessageType.ManifestAck, new ManifestAckDto(false, msg), ct).ConfigureAwait(false);
+                return;
+            }
+        }
+
         using var session = new ActiveSession(tokenHex, manifest, _storage, info => FileReceived?.Invoke(info));
 
         try
@@ -308,8 +325,11 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            string msg = InsufficientStorageException.IsOutOfSpace(ex)
+                ? $"Недостаточно места на получателе: нужно {InsufficientStorageException.FormatBytes(manifest.TotalBytes)}."
+                : OperonLog.Describe(ex);
             await ProtocolFraming.WriteControlMessageAsync(
-                ssl, ControlMessageType.ManifestAck, new ManifestAckDto(false, ex.Message), ct).ConfigureAwait(false);
+                ssl, ControlMessageType.ManifestAck, new ManifestAckDto(false, msg), ct).ConfigureAwait(false);
             return;
         }
 
@@ -340,9 +360,35 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
 
             TransferCompleted?.Invoke(result);
         }
+        catch (Exception ex)
+        {
+            session.Fail(ex);
+            string reason = InsufficientStorageException.IsOutOfSpace(ex)
+                ? "Недостаточно места на получателе во время передачи (освободите место и повторите)."
+                : OperonLog.Describe(ex);
+            await TrySendTransferCancelAsync(ssl, reason).ConfigureAwait(false);
+            throw;
+        }
         finally
         {
             _sessions.TryRemove(tokenHex, out _);
+        }
+    }
+
+    private static async Task TrySendTransferCancelAsync(SslStream ssl, string reason)
+    {
+        try
+        {
+            using var cancelCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await ProtocolFraming.WriteControlMessageAsync(
+                ssl,
+                ControlMessageType.TransferCancel,
+                new TransferCancelDto(reason),
+                cancelCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Control socket may already be closed by sender.
         }
     }
 
@@ -360,11 +406,14 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         byte[] bufB = ArrayPool<byte>.Shared.Rent(IoBufferSize);
         var hasher = new XxHash64();
 
+        using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(ct, session.FailedToken);
+        var streamCt = streamCts.Token;
+
         try
         {
-            while (!ct.IsCancellationRequested)
+            while (!streamCt.IsCancellationRequested)
             {
-                await dataStream.ReadExactlyAsync(header, ct).ConfigureAwait(false);
+                await dataStream.ReadExactlyAsync(header, streamCt).ConfigureAwait(false);
                 var (frameType, fileId, offset, length, expectedHash) = ProtocolFraming.ReadDataHeader(header);
 
                 if (frameType == ProtocolFraming.DataFrameEnd)
@@ -392,7 +441,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
                 while (remaining > 0)
                 {
                     int toRead = Math.Min(currentBuf.Length, remaining);
-                    int read = await dataStream.ReadAsync(currentBuf.AsMemory(0, toRead), ct).ConfigureAwait(false);
+                    int read = await dataStream.ReadAsync(currentBuf.AsMemory(0, toRead), streamCt).ConfigureAwait(false);
                     if (read == 0)
                         throw new EndOfStreamException($"Stream #{streamIndex} closed mid-chunk.");
 
@@ -403,7 +452,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
 
                     long posForWrite = writePos;
                     byte[] bufForWrite = currentBuf;
-                    pendingWrite = RandomAccess.WriteAsync(targetFile.Handle, bufForWrite.AsMemory(0, read), posForWrite, ct).AsTask();
+                    pendingWrite = RandomAccess.WriteAsync(targetFile.Handle, bufForWrite.AsMemory(0, read), posForWrite, streamCt).AsTask();
 
                     writePos += read;
                     remaining -= read;
@@ -422,11 +471,14 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
                 session.MarkChunkDone(targetFile.RelativePath);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !session.IsCompleted)
         {
+            Exception reportEx = InsufficientStorageException.IsOutOfSpace(ex)
+                ? new InsufficientStorageException("Недостаточно места на получателе во время передачи.")
+                : ex;
             if (!session.IsCompleted)
-                session.Fail(ex);
-            throw;
+                session.Fail(reportEx);
+            throw reportEx;
         }
         finally
         {
@@ -495,6 +547,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         private readonly FileState[] _files;
         private readonly Stopwatch _sw = Stopwatch.StartNew();
         private readonly CancellationTokenSource _allCompletedCts = new();
+        private readonly CancellationTokenSource _failedCts = new();
         private readonly TaskCompletionSource _completionTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private long _bytesReceived;
@@ -507,6 +560,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
         public string CurrentFileName => Volatile.Read(ref _currentFileName);
         public TimeSpan Elapsed => _sw.Elapsed;
         public CancellationToken AllCompletedToken => _allCompletedCts.Token;
+        public CancellationToken FailedToken => _failedCts.Token;
 
         public ActiveSession(
             string tokenHex,
@@ -571,6 +625,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
 
         public void Fail(Exception ex)
         {
+            _failedCts.Cancel();
             _allCompletedCts.Cancel();
             _completionTcs.TrySetException(ex);
         }
@@ -584,6 +639,7 @@ public sealed class HighSpeedReceiver : IAsyncDisposable
 
         public void Dispose()
         {
+            _failedCts.Dispose();
             _allCompletedCts.Dispose();
             foreach (var f in _files)
                 f?.Dispose();

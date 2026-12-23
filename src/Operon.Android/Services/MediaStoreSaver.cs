@@ -73,6 +73,25 @@ public static class SaveDirectorySettings
 /// </summary>
 public sealed class MediaStoreFileStorage(Context context) : IReceivedFileStorage
 {
+    public long? GetAvailableFreeSpaceBytes()
+    {
+        try
+        {
+            string? path = Environment.ExternalStorageDirectory?.AbsolutePath
+                           ?? context.GetExternalFilesDir(Environment.DirectoryDownloads)?.AbsolutePath
+                           ?? context.FilesDir?.AbsolutePath;
+            if (string.IsNullOrEmpty(path))
+                return null;
+
+            using var stat = new StatFs(path);
+            return stat.AvailableBytes;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public IReceivedFileHandle OpenForWrite(string sanitizedRelativePath, long expectedSize)
     {
         string baseRelativePath = SaveDirectorySettings.GetSaveRelativePath(context);
@@ -125,7 +144,22 @@ public sealed class MediaStoreFileStorage(Context context) : IReceivedFileStorag
 
             if (expectedSize > 0)
             {
-                try { RandomAccess.SetLength(safeHandle, expectedSize); } catch { }
+                try
+                {
+                    RandomAccess.SetLength(safeHandle, expectedSize);
+                }
+                catch (Exception ex) when (InsufficientStorageException.IsOutOfSpace(ex))
+                {
+                    safeHandle.Dispose();
+                    throw new InsufficientStorageException(
+                        $"Недостаточно места для сохранения {fileName} ({InsufficientStorageException.FormatBytes(expectedSize)}).",
+                        expectedSize,
+                        GetAvailableFreeSpaceBytes() ?? 0);
+                }
+                catch
+                {
+                    // Non-fatal preallocation failure on filesystems that don't support ftruncate.
+                }
             }
 
             return new DirectMediaStoreHandle(resolver, uri, sanitizedRelativePath, $"{relativePath}/{fileName}", safeHandle);
